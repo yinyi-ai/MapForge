@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MapForge · WMTS 影像工作台</title>
+<style>
+:root{
+  --bg:#f7f7f8; --card:#fff; --track:#eeeef0; --text:#0c0c0e; --muted:#71717a;
+  --line:#e7e7ea; --accent:#111113; --accent-fg:#fff; --ring:rgba(17,17,19,.13);
+  --ok:#0e9f6e; --err:#dc2626; --warn:#b45309; --radius:16px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0b0b0d; --card:#141416; --track:#1e1e22; --text:#f4f4f5; --muted:#8b8b93;
+    --line:#242429; --accent:#fafafa; --accent-fg:#0b0b0d; --ring:rgba(250,250,250,.15);
+    --ok:#34d399; --err:#f87171; --warn:#fbbf24;
+  }
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{height:100%}
+body{
+  margin:0; background:var(--bg); color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",
+    "PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased;
+}
+button,input,select{font:inherit;color:inherit}
+::selection{background:var(--ring)}
+
+.shell{display:grid;grid-template-columns:minmax(380px,440px) 1fr;height:100vh}
+.left{overflow-y:auto;padding:26px 26px 140px;border-right:1px solid var(--line)}
+.right{display:flex;flex-direction:column;overflow:hidden;background:var(--bg)}
+
+/* 品牌 */
+.brand{display:flex;align-items:center;gap:11px;margin-bottom:26px}
+.mark{width:34px;height:34px;border-radius:9px;background:var(--accent);position:relative;flex:none;overflow:hidden}
+.mark::before{content:"";position:absolute;inset:9px 9px 9px 9px;border:1.5px solid var(--accent-fg);opacity:.85;border-radius:2px;transform:skewY(-14deg)}
+.mark::after{content:"";position:absolute;left:9px;right:9px;top:50%;height:1.5px;background:var(--accent-fg);opacity:.5}
+.brand h1{margin:0;font-size:15px;font-weight:640;letter-spacing:-.01em}
+.brand p{margin:1px 0 0;font-size:11.5px;color:var(--muted);letter-spacing:.02em}
+
+/* 分组 */
+.group{margin-bottom:22px}
+.gh{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.gh span{font-size:11px;font-weight:640;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+.gh em{font-style:normal;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px}
+.row{display:flex;gap:10px}
+.row>*{flex:1;min-width:0}
+.field{display:block;margin-bottom:12px}
+.field:last-child{margin-bottom:0}
+.field label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:5px}
+
+/* 输入 */
+select,input[type=text],input[type=password],input[type=number]{
+  width:100%;height:38px;padding:0 11px;border-radius:10px;
+  border:1px solid var(--line);background:var(--bg);outline:0;
+  transition:border-color .15s,box-shadow .15s;
+}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);
+  background-position:calc(100% - 17px) 17px,calc(100% - 12px) 17px;background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:30px}
+select:focus,input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}
+input[type=number]{font-variant-numeric:tabular-nums}
+input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+input::placeholder{color:var(--muted);opacity:.7}
+
+/* 分段 */
+.seg{display:flex;gap:2px;padding:3px;background:var(--track);border-radius:11px}
+.seg button{flex:1;height:31px;border:0;border-radius:8px;background:transparent;color:var(--muted);
+  font-size:12.5px;cursor:pointer;transition:.15s;white-space:nowrap}
+.seg button[aria-selected=true]{background:var(--card);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.09);font-weight:560}
+.seg button:disabled{opacity:.35;cursor:not-allowed}
+
+/* 开关行 */
+.sw-row{display:flex;align-items:center;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line)}
+.sw-row:last-child{border-bottom:0;padding-bottom:0}
+.sw-row:first-child{padding-top:0}
+.sw-row .t{font-size:13.5px}
+.sw-row .d{font-size:11.5px;color:var(--muted);margin-top:1px}
+.switch{position:relative;flex:none;width:42px;height:25px}
+.switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.sw{position:absolute;inset:0;border-radius:99px;background:var(--track);transition:.18s;pointer-events:none}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.28);transition:.18s}
+.switch input:checked + .sw{background:var(--ok)}
+.switch input:checked + .sw::after{transform:translateX(17px)}
+
+/* 层级 chips */
+.levels{display:grid;grid-template-columns:repeat(auto-fill,minmax(52px,1fr));gap:6px}
+.lv{border:1px solid var(--line);background:var(--card);border-radius:9px;padding:8px 0;
+  text-align:center;cursor:pointer;transition:.13s}
+.lv b{display:block;font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
+.lv i{display:block;font-style:normal;font-size:9.5px;color:var(--muted);margin-top:1px;letter-spacing:-.01em}
+.lv:hover{border-color:var(--muted)}
+.lv[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+.lv[aria-pressed=true] i{color:var(--accent-fg);opacity:.65}
+.lv[disabled]{opacity:.34;cursor:not-allowed;text-decoration:line-through}
+
+/* 主按钮 */
+.actions{position:fixed;left:0;bottom:0;width:min(440px,100%);padding:16px 26px 20px;
+  background:linear-gradient(to top,var(--bg) 62%,transparent);pointer-events:none}
+.actions .inner{pointer-events:auto;display:flex;gap:8px}
+.primary{flex:1;height:46px;border:0;border-radius:12px;background:var(--accent);color:var(--accent-fg);
+  font-size:14px;font-weight:600;letter-spacing:.01em;cursor:pointer;transition:.15s;
+  box-shadow:0 1px 2px rgba(0,0,0,.14),0 6px 18px -8px rgba(0,0,0,.28)}
+.primary:hover{opacity:.9}
+.primary:disabled{opacity:.35;cursor:not-allowed;box-shadow:none}
+.ghost{height:46px;padding:0 16px;border:1px solid var(--line);background:var(--card);
+  border-radius:12px;cursor:pointer;font-size:13px;color:var(--muted)}
+.ghost:hover{color:var(--text);border-color:var(--muted)}
+
+/* 右侧 */
+.head{display:flex;align-items:center;justify-content:space-between;padding:22px 30px 0}
+.head h2{margin:0;font-size:14px;font-weight:600}
+.badge{font-size:11px;padding:3px 9px;border-radius:99px;background:var(--track);color:var(--muted);
+  font-variant-numeric:tabular-nums}
+.badge.live{background:rgba(14,159,110,.12);color:var(--ok)}
+.badge.bad{background:rgba(220,38,38,.12);color:var(--err)}
+.quitbtn{border:0;background:none;color:var(--muted);font-size:12px;cursor:pointer;
+  padding:4px 8px;border-radius:7px;transition:.15s}
+.quitbtn:hover{background:var(--track);color:var(--text)}
+
+.stage{padding:20px 30px 30px;flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:16px}
+
+/* 空状态 */
+.empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  color:var(--muted);gap:12px;min-height:280px}
+.empty svg{opacity:.5}
+.empty p{margin:0;font-size:13px;max-width:280px;line-height:1.6}
+
+/* 进度卡 */
+.pcard{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px}
+.ptop{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:14px}
+.pct{font-size:34px;font-weight:600;letter-spacing:-.03em;line-height:1;font-variant-numeric:tabular-nums}
+.pct small{font-size:15px;font-weight:500;color:var(--muted);margin-left:2px}
+.pmeta{text-align:right;font-size:11.5px;color:var(--muted);line-height:1.7;font-variant-numeric:tabular-nums}
+.bar{height:5px;border-radius:3px;background:var(--track);overflow:hidden}
+.bar>i{display:block;height:100%;width:0;border-radius:3px;background:var(--accent);transition:width .35s ease}
+.bar>i.indet{width:38% !important;animation:indet 1.15s cubic-bezier(.45,0,.25,1) infinite}
+@keyframes indet{0%{margin-left:-38%}100%{margin-left:100%}}
+
+/* 阶段 */
+.steps{display:flex;gap:0;margin-top:16px}
+.step{flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;position:relative;font-size:11px;color:var(--muted)}
+.step::before{content:"";position:absolute;top:5px;left:-50%;width:100%;height:1px;background:var(--line)}
+.step:first-child::before{display:none}
+.step i{width:11px;height:11px;border-radius:50%;background:var(--track);border:1px solid var(--line);z-index:1;transition:.2s}
+.step.on{color:var(--text)}
+.step.on i{background:var(--accent);border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}
+.step.done i{background:var(--ok);border-color:var(--ok)}
+.step.skip{opacity:.42}
+.step.done::before,.step.on::before{background:var(--ok)}
+
+/* 统计 */
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);
+  border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.cell{background:var(--card);padding:13px 15px}
+.cell span{display:block;font-size:11px;color:var(--muted);margin-bottom:3px}
+.cell b{font-size:17px;font-weight:600;letter-spacing:-.015em;font-variant-numeric:tabular-nums}
+.cell b em{font-style:normal;font-size:11px;font-weight:500;color:var(--muted);margin-left:2px}
+
+/* 日志 */
+.logbox{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;flex:1;min-height:160px;display:flex;flex-direction:column}
+.logh{display:flex;align-items:center;justify-content:space-between;padding:11px 15px;border-bottom:1px solid var(--line)}
+.logh span{font-size:11px;font-weight:640;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.logh button{border:0;background:none;color:var(--muted);font-size:11.5px;cursor:pointer;padding:2px 4px}
+.logh button:hover{color:var(--text)}
+.logs{flex:1;overflow-y:auto;padding:10px 14px;font-family:ui-monospace,SFMono-Regular,"Cascadia Mono",Consolas,monospace;
+  font-size:11.5px;line-height:1.75;color:var(--muted);white-space:pre-wrap;word-break:break-all}
+.logs div:last-child{color:var(--text)}
+
+/* 完成卡 */
+.done-card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px}
+.done-card h3{margin:0 0 4px;font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+.dot-ok{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none}
+.preview-wrap{margin-top:12px;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:var(--bg);max-height:260px;display:flex;align-items:center;justify-content:center}
+.preview-wrap img{display:block;max-width:100%;max-height:260px;object-fit:contain}
+.files{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:7px}
+.files li{display:flex;align-items:center;gap:9px;font-size:12.5px;color:var(--muted);
+  padding:9px 11px;background:var(--bg);border-radius:10px;overflow:hidden}
+.files li b{font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.files li span{margin-left:auto;font-size:11px;flex:none;font-variant-numeric:tabular-nums}
+
+.hint{font-size:11.5px;color:var(--muted);margin-top:8px;line-height:1.6}
+.hint.warn{color:var(--warn)}
+.err{color:var(--err);font-size:12.5px;margin-top:8px}
+details.adv{border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
+details.adv summary{cursor:pointer;font-size:11.5px;color:var(--muted);list-style:none;user-select:none}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary::before{content:"＋ ";opacity:.7}
+details.adv[open] summary::before{content:"− "}
+details.adv .row{margin-top:10px}
+
+@media(max-width:880px){
+  .shell{grid-template-columns:1fr;height:auto}
+  .left{border-right:0;border-bottom:1px solid var(--line);padding-bottom:26px}
+  .actions{position:sticky;width:100%}
+  .right{min-height:70vh}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="left">
+    <div class="brand">
+      <div class="mark"></div>
+      <div>
+        <h1>MapForge</h1>
+        <p>WMTS 影像工作台</p>
+      </div>
+    </div>
+
+    <!-- 服务 -->
+    <div class="group">
+      <div class="gh"><span>服务</span><em id="svcMeta"></em></div>
+      <div class="card">
+        <div class="field">
+          <label>服务商</label>
+          <select id="provider"></select>
+        </div>
+        <div class="field">
+          <label>内容</label>
+          <div class="seg" id="kindSeg">
+            <button data-kind="image" aria-selected="true">影像</button>
+            <button data-kind="vector">矢量</button>
+            <button data-kind="label">注记</button>
+            <button data-kind="custom">自定义</button>
+          </div>
+        </div>
+        <div class="field" id="dsField">
+          <label>数据集</label>
+          <select id="dataset"></select>
+        </div>
+        <div class="field" id="urlField" hidden>
+          <label>WMTS 地址</label>
+          <input type="text" id="customUrl" placeholder="https://…/wmts" spellcheck="false">
+        </div>
+        <div class="field" id="layerField" hidden>
+          <label>图层</label>
+          <select id="customLayer"></select>
+        </div>
+        <div class="field">
+          <label>许可密钥 (tk)</label>
+          <div class="row">
+            <input type="password" id="tk" placeholder="填入你的天地图密钥" spellcheck="false" autocomplete="off">
+            <button class="ghost" id="eye" style="height:38px;padding:0 12px;flex:none;width:44px" title="显示/隐藏">◉</button>
+          </div>
+          <div class="sw-row" style="border:0;padding:10px 0 0">
+            <div><div class="t" style="font-size:12.5px">记住密钥</div></div>
+            <label class="switch"><input type="checkbox" id="remember" checked><span class="sw"></span></label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 范围 -->
+    <div class="group">
+      <div class="gh"><span>范围</span><em id="crsMeta"></em></div>
+      <div class="card">
+        <div class="row">
+          <div class="field"><label>西经 / W</label><input type="number" id="w" step="0.000001" value="118.05"></div>
+          <div class="field"><label>东经 / E</label><input type="number" id="e" step="0.000001" value="118.57"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>南纬 / S</label><input type="number" id="s" step="0.000001" value="24.45"></div>
+          <div class="field"><label>北纬 / N</label><input type="number" id="n" step="0.000001" value="24.86"></div>
+        </div>
+        <button class="ghost" id="importVec" style="width:100%;height:36px;margin-top:2px">导入矢量文件…</button>
+        <input type="file" id="vecFile" accept=".geojson,.json,.shp,.dxf" hidden>
+        <div class="hint" id="scopeHint">填经纬度，或导入 GeoJSON / Shapefile / DXF 自动取外包范围</div>
+      </div>
+    </div>
+
+    <!-- 层级 -->
+    <div class="group">
+      <div class="gh"><span>层级</span><em id="levelMeta"></em></div>
+      <div class="card">
+        <div class="levels" id="levels"><div class="lv" style="grid-column:1/-1;cursor:default">读取服务信息…</div></div>
+        <div class="field" id="timeField" hidden style="margin-top:12px">
+          <label>时相</label>
+          <select id="time"></select>
+          <div class="hint" id="timeHint" style="margin-top:6px"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 处理 -->
+    <div class="group">
+      <div class="gh"><span>处理</span></div>
+      <div class="card">
+        <div class="sw-row">
+          <div><div class="t">匀光匀色</div><div class="d">消除分幅与瓦片色差</div></div>
+          <label class="switch"><input type="checkbox" id="balance" checked><span class="sw"></span></label>
+        </div>
+        <div class="sw-row">
+          <div><div class="t">去除水印</div><div class="d">自动识别并内容感知填充</div></div>
+          <label class="switch"><input type="checkbox" id="watermark" checked><span class="sw"></span></label>
+        </div>
+        <div class="sw-row" style="display:block">
+          <div style="margin-bottom:8px"><div class="t">导出格式</div></div>
+          <div class="seg" id="fmtSeg">
+            <button data-fmt="tiff" aria-selected="true">GeoTIFF</button>
+            <button data-fmt="jpg">JPEG</button>
+            <button data-fmt="both">两者</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 保存 -->
+    <div class="group">
+      <div class="gh"><span>保存</span></div>
+      <div class="card">
+        <div class="field">
+          <label>输出目录</label>
+          <input type="text" id="outDir" spellcheck="false">
+        </div>
+        <div class="field">
+          <label>成果名称</label>
+          <input type="text" id="outName" placeholder="留空自动按时间命名" spellcheck="false">
+        </div>
+        <details class="adv">
+          <summary>连接参数</summary>
+          <div class="row">
+            <div class="field"><label>并发</label><input type="number" id="workers" value="8" min="1" max="32"></div>
+            <div class="field"><label>重试</label><input type="number" id="retries" value="4" min="0" max="10"></div>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="actions">
+      <div class="inner">
+        <button class="primary" id="go">开始处理</button>
+        <button class="ghost" id="stop" hidden>停止</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="right">
+    <div class="head">
+      <h2>状态</h2>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="badge" id="badge">待命</span>
+        <button class="quitbtn" id="quit" title="退出应用">退出</button>
+      </div>
+    </div>
+    <div class="stage" id="stage">
+      <div class="empty" id="empty">
+        <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2">
+          <path d="M3 7l6-3 6 3 6-3v13l-6 3-6-3-6 3V7z"/><path d="M9 4v13M15 7v13"/>
+        </svg>
+        <p>选定服务与范围后开始。<br>下载、拼接、匀色、去水印、导出会自动完成。</p>
+      </div>
+
+      <div class="pcard" id="pcard" hidden>
+        <div class="ptop">
+          <div class="pct" id="pct">0<small>%</small></div>
+          <div class="pmeta" id="pmeta"></div>
+        </div>
+        <div class="bar"><i id="barFill"></i></div>
+        <div class="steps" id="steps">
+          <div class="step" data-k="download"><i></i><span>下载</span></div>
+          <div class="step" data-k="mosaic"><i></i><span>拼接</span></div>
+          <div class="step" data-k="balance"><i></i><span>匀色</span></div>
+          <div class="step" data-k="watermark"><i></i><span>去水印</span></div>
+          <div class="step" data-k="export"><i></i><span>导出</span></div>
+        </div>
+      </div>
+
+      <div class="grid3" id="stats" hidden>
+        <div class="cell"><span>瓦片</span><b id="stTiles">—</b></div>
+        <div class="cell"><span>成图</span><b id="stSize">—</b></div>
+        <div class="cell"><span>分辨率</span><b id="stRes">—</b></div>
+      </div>
+      <div class="hint warn" id="warnBox" hidden></div>
+
+      <div class="done-card" id="doneCard" hidden>
+        <h3><span class="dot-ok"></span><span id="doneTitle">已完成</span></h3>
+        <div class="hint" id="donePath"></div>
+        <div class="preview-wrap" id="previewWrap" hidden><img id="previewImg" alt="成果预览"></div>
+        <ul class="files" id="doneFiles"></ul>
+        <button class="ghost" id="openDir" style="width:100%;height:38px;margin-top:12px">打开输出文件夹</button>
+      </div>
+
+      <div class="logbox" id="logbox" hidden>
+        <div class="logh"><span>日志</span><button id="clearLog">清空</button></div>
+        <div class="logs" id="logs"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('t') || '';
+const $ = id => document.getElementById(id);
+
+async function get(p){
+  const r = await fetch(p, {headers:{'X-Token':TOKEN}});
+  return r.json();
+}
+async function post(p, body){
+  const r = await fetch(p, {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-Token':TOKEN},
+    body: JSON.stringify(body||{})
+  });
+  return r.json();
+}
+
+const S = {
+  providers:[], provider:null, kind:'image', dataset:null, layer:'',
+  info:null, level:0, usable:[], times:[], allTimes:[], timeSeq:0, tiles:0,
+  running:false, since:0, skipped:[], pin:false,
+  tkSaved:{}
+};
+
+/* ---------- 渲染工具 ---------- */
+function el(tag, cls, txt){ const e=document.createElement(tag); if(cls)e.className=cls; if(txt!=null)e.textContent=txt; return e; }
+
+function fmtRes(m){ return m>=1000? (m/1000).toFixed(1)+'km' : (m>=1? m.toFixed(m<10?1:0)+'m' : m.toFixed(2)+'m'); }
+
+/* ---------- 服务 ---------- */
+async function boot(){
+  const d = await get('/api/services');
+  S.providers = d.providers || [];
+  S.tkSaved = d.tk || {};
+  $('outDir').value = d.default_out || '';
+
+  const sel = $('provider');
+  sel.innerHTML = '';
+  S.providers.forEach(p => {
+    const o = el('option', null, p.name); o.value = p.id; sel.appendChild(o);
+  });
+  // 优先福建
+  const pref = S.providers.find(p => p.id.startsWith('fjmap')) || S.providers[0];
+  if (pref) sel.value = pref.id;
+  sel.onchange = () => selectProvider(sel.value);
+  selectProvider(sel.value);
+}
+
+function selectProvider(id){
+  S.provider = S.providers.find(p => p.id === id) || null;
+  if (!S.provider) return;
+  const tk = S.tkSaved[S.provider.id] || '';
+  $('tk').value = tk;
+  renderKinds();
+}
+
+function renderKinds(){
+  const seg = $('kindSeg');
+  const kinds = new Set((S.provider?.datasets||[]).map(d=>d.kind));
+  [...seg.children].forEach(b=>{
+    const k = b.dataset.kind;
+    b.disabled = k!=='custom' && !kinds.has(k);
+  });
+  let k = S.kind;
+  if (k!=='custom' && !kinds.has(k)) k = [...kinds][0] || 'custom';
+  setKind(k);
+}
+
+function setKind(k){
+  S.kind = k;
+  S.layer = '';
+  $('layerField').hidden = true;
+  [...$('kindSeg').children].forEach(b=>b.setAttribute('aria-selected', String(b.dataset.kind===k)));
+  $('dsField').hidden = k==='custom';
+  $('urlField').hidden = k!=='custom';
+  if (k==='custom'){
+    S.dataset = null;
+    $('svcMeta').textContent = '';
+    if ($('customUrl').value.trim()) probe();
+    else renderLevelsPlaceholder('输入 WMTS 地址后读取');
+  } else {
+    const list = (S.provider?.datasets||[]).filter(d=>d.kind===k);
+    const sel = $('dataset');
+    sel.innerHTML = '';
+    list.forEach(d=>{ const o=el('option',null,d.label); o.value=d.short; sel.appendChild(o); });
+    sel.onchange = () => { S.dataset = sel.value; probe(); };
+    S.dataset = list[0]?.short || null;
+    if (S.dataset) probe(); else renderLevelsPlaceholder('该服务无此类内容');
+  }
+}
+
+/* ---------- 探测 ---------- */
+let probeTimer = null;
+function scheduleProbe(){
+  clearTimeout(probeTimer);
+  probeTimer = setTimeout(probe, 550);
+}
+
+async function probe(){
+  const body = {
+    provider: S.provider?.id,
+    dataset: S.dataset,
+    layer: S.layer || '',
+    tk: $('tk').value.trim(),
+    custom_url: S.kind==='custom' ? $('customUrl').value.trim() : ''
+  };
+  if (S.kind==='custom' && !body.custom_url){ renderLevelsPlaceholder('输入 WMTS 地址后读取'); return; }
+  if (S.kind!=='custom' && !body.dataset) return;
+
+  $('svcMeta').textContent = '读取中…';
+  renderLevelsPlaceholder('探测层级权限…');
+  const r = await post('/api/probe', body);
+  if (r.error){
+    $('svcMeta').textContent = '';
+    renderLevelsPlaceholder(r.error);
+    return;
+  }
+  S.info = r;
+  S.usable = r.usable || [];
+  const lvs = r.levels || [];
+  $('svcMeta').textContent = lvs.length ? ('L' + lvs[0].l + '–' + lvs[lvs.length-1].l) : '';
+  $('crsMeta').textContent = r.crs || '';
+  renderCustomLayers(r);
+  renderLevels(r);
+  renderTimes(r);
+  estimate();
+}
+
+function renderCustomLayers(r){
+  const f = $('layerField'), sel = $('customLayer');
+  const layers = r.layers || [];
+  if (S.kind !== 'custom' || layers.length <= 1){ f.hidden = true; sel.innerHTML = ''; return; }
+  f.hidden = false; sel.innerHTML = '';
+  layers.forEach(ly=>{
+    const o = el('option', null, ly.title && ly.title !== ly.id ? (ly.title + ' (' + ly.id + ')') : ly.id);
+    o.value = ly.id; sel.appendChild(o);
+  });
+  sel.value = r.layer || layers[0].id;
+  sel.onchange = () => { S.layer = sel.value; probe(); };
+}
+
+function renderLevelsPlaceholder(txt){
+  $('levels').innerHTML = '';
+  const d = el('div','lv',txt);
+  d.style.cssText='grid-column:1/-1;cursor:default;color:var(--muted);font-size:11.5px;padding:8px 0';
+  $('levels').appendChild(d);
+}
+
+function renderLevels(r){
+  const box = $('levels'); box.innerHTML='';
+  const usable = new Set(r.usable||[]);
+  (r.levels||[]).forEach(x=>{
+    const b = el('div','lv');
+    b.innerHTML = '<b>L'+x.l+'</b>';
+    b.title = '地面分辨率 ' + fmtRes(x.res_m);
+    if (!usable.has(x.l)) b.disabled = true;
+    b.setAttribute('aria-pressed', 'false');
+    if (usable.has(x.l)) b.onclick = ()=>{ S.level=x.l; paintLevels(); scheduleEstimate(); scheduleProbeTimes(); };
+    box.appendChild(b);
+  });
+  // 默认：上次选的还在可用集里就保留，否则取最高
+  if (!usable.has(S.level)) S.level = r.best || Math.max(...(r.usable||[0]));
+  paintLevels();
+  if (r.note) setHint(r.note, true);
+}
+
+function paintLevels(){
+  [...$('levels').children].forEach((b,i)=>{
+    const lv = S.info?.levels?.[i]?.l;
+    b.setAttribute('aria-pressed', String(lv===S.level));
+  });
+  const cur = (S.info?.levels||[]).find(x=>x.l===S.level);
+  $('levelMeta').textContent = cur ? ('L'+cur.l+' · '+fmtRes(cur.res_m)) : '';
+}
+
+function renderTimes(r){
+  const f = $('timeField'), sel = $('time'), hint = $('timeHint');
+  sel.innerHTML = '';
+  S.allTimes = r.times || [];
+  if (!S.allTimes.length){ f.hidden = true; hint.textContent = ''; return; }
+  f.hidden = false;
+  fillTimeSelect(S.allTimes);
+  probeTimes();
+}
+
+function fillTimeSelect(list, isFiltered){
+  const sel = $('time');
+  const prev = sel.value;
+  sel.innerHTML = '';
+  list.forEach((t,i)=>{
+    const o = el('option', null, t + (i===0 ? (isFiltered ? '（最新可用）' : '（最新）') : ''));
+    o.value = t; sel.appendChild(o);
+  });
+  if (prev && list.includes(prev)) sel.value = prev;
+}
+
+let ptTimer = null;
+function scheduleProbeTimes(){
+  if (!S.allTimes.length) return;
+  clearTimeout(ptTimer);
+  ptTimer = setTimeout(probeTimes, 650);
+}
+
+async function probeTimes(){
+  if (!S.allTimes.length || !S.info) return;
+  const bbox = readBBox();
+  if (!bbox || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) return;
+  const seq = ++S.timeSeq;
+  const hint = $('timeHint');
+  hint.textContent = '正在筛查当前范围实际有影像的期次…';
+  hint.classList.remove('warn');
+  const r = await post('/api/probe_times', {
+    provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '',
+    tk: $('tk').value.trim(),
+    custom_url: S.kind==='custom'? $('customUrl').value.trim() : '',
+    level: S.level, bbox
+  });
+  if (seq !== S.timeSeq) return;
+  if (r.error){ hint.textContent = r.error; hint.classList.add('warn'); return; }
+  if (!r.probed){
+    hint.textContent = '填入密钥后将自动筛查当前范围可用期次（共 ' + S.allTimes.length + ' 期）';
+    return;
+  }
+  const avail = r.available || [];
+  if (avail.length){
+    fillTimeSelect(avail, true);
+    hint.textContent = '当前范围实际可用 ' + avail.length + ' 期（服务共 ' + (r.total || S.allTimes.length) + ' 期）';
+    hint.classList.remove('warn');
+  } else {
+    fillTimeSelect(S.allTimes, false);
+    hint.textContent = '当前范围在各期次均未检测到有效瓦片（保留全部列表供参考）';
+    hint.classList.add('warn');
+  }
+}
+
+/* ---------- 估算 ---------- */
+let estTimer=null;
+function scheduleEstimate(){ S.pin=false; clearTimeout(estTimer); estTimer=setTimeout(()=>{ estimate(); scheduleProbeTimes(); },400); }
+
+function readBBox(){
+  const v = ['w','s','e','n'].map(id=>parseFloat($(id).value));
+  return v.some(isNaN)? null : v;
+}
+
+async function estimate(){
+  if (S.pin) return;
+  const bbox = readBBox();
+  if (!bbox || (!S.dataset && S.kind!=='custom') || !S.info) return;
+  if (bbox[0] >= bbox[2] || bbox[1] >= bbox[3]){
+    $('stats').hidden = true; setHint('范围无效：要求 西 < 东 且 南 < 北', true); return;
+  }
+  const body = {
+    provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '', layer: S.layer || '',
+    tk: $('tk').value.trim(),
+    custom_url: S.kind==='custom'? $('customUrl').value.trim() : '',
+    level: S.level, bbox
+  };
+  const r = await post('/api/estimate', body);
+  if (r.error){ $('stats').hidden = true; setHint(r.error, true); return; }
+  $('stats').hidden = false;
+  $('stTiles').textContent = r.tiles.toLocaleString();
+  $('stSize').innerHTML = r.w + '<em>×</em>' + r.h;
+  $('stRes').innerHTML = fmtRes(r.res_m);
+  S.tiles = r.tiles;
+  $('go').disabled = S.running;
+
+  const msgs = [];
+  if (r.large_stream)
+    msgs.push('超大幅面（' + r.w + '×' + r.h + '），将自动启用低内存流式 BigTIFF 无限制导出（支持流式匀色与去水印）。');
+  if (r.tiles > 8000)
+    msgs.push('L' + r.level + ' 下共 ' + r.tiles.toLocaleString() + ' 张瓦片，建议降低层级或缩小范围后再开始。');
+  if ($('watermark').checked && (r.w < 8000 || r.h < 8000))
+    msgs.push('去水印依赖重复样本，成图建议 8000×8000 以上；当前尺寸可能自动跳过。');
+  $('warnBox').hidden = !msgs.length;
+  $('warnBox').innerHTML = msgs.join('<br>');
+
+  setHint('预计约 ' + (r.mb>=1024? (r.mb/1024).toFixed(1)+' GB' : Math.round(r.mb)+' MB')
+    + ' 原始数据', msgs.length > 0);
+}
+
+function setHint(t, warn){
+  const h = $('scopeHint');
+  h.hidden = false;
+  h.textContent = t;
+  h.classList.toggle('warn', !!warn);
+}
+
+/* ---------- 启动 ---------- */
+async function start(){
+  const bbox = readBBox();
+  if (!bbox){ alert('请填写完整的经纬度范围'); return; }
+  if (bbox[0]>=bbox[2] || bbox[1]>=bbox[3]){ alert('范围无效：西<东、南<北'); return; }
+  if (S.tiles > 20000 &&
+      !confirm('当前设置需要 ' + S.tiles.toLocaleString() + ' 张瓦片，可能耗时数小时。继续？')) return;
+
+  S.running = true; S.since = 0; S.pin = true;
+  $('go').disabled = true; $('stop').hidden = false;
+  $('empty').hidden = true; $('doneCard').hidden = true; $('previewWrap').hidden = true;
+  $('pcard').hidden = false; $('logbox').hidden = false;
+  $('barFill').style.background = 'var(--accent)'; $('barFill').style.width = '0%';
+  $('logs').innerHTML = '';
+  $('badge').className = 'badge live';
+  $('badge').textContent = '运行中';
+
+  S.skipped = [];
+  if (!$('balance').checked) S.skipped.push('balance');
+  if (!$('watermark').checked) S.skipped.push('watermark');
+  paintSteps('prepare');
+
+  const body = {
+    provider: S.provider?.id, dataset: S.dataset,
+    custom_url: S.kind==='custom'? $('customUrl').value.trim() : '',
+    tk: $('tk').value.trim(),
+    level: S.level, bbox,
+    time: $('time').value || '',
+    balance: $('balance').checked,
+    watermark: $('watermark').checked,
+    format: $('fmtSeg').querySelector('[aria-selected=true]').dataset.fmt,
+    out: $('outDir').value.trim(),
+    name: $('outName').value.trim(),
+    workers: parseInt($('workers').value||'8',10),
+    retries: parseInt($('retries').value||'4',10)
+  };
+
+  if ($('remember').checked){
+    const pid = S.provider?.id || 'custom';
+    S.tkSaved[pid] = body.tk;
+    await post('/api/save_tk', {provider: pid, tk: body.tk});
+  }
+
+  const r = await post('/api/start', body);
+  if (r.error){ S.running=false; $('go').disabled=false; $('stop').hidden=true;
+    $('badge').className='badge bad'; $('badge').textContent='失败';
+    setHint(r.error, true); return; }
+  poll();
+}
+
+function paintSteps(stage){
+  const order = ['download','mosaic','balance','watermark','export'];
+  const idx = order.indexOf(stage);
+  [...$('steps').children].forEach((s,i)=>{
+    const k = s.dataset.k;
+    s.className = 'step';
+    if (S.skipped.includes(k)) { s.classList.add('skip'); return; }
+    if (stage === 'finish') { s.classList.add('done'); return; }
+    if (idx < 0) return;
+    if (i < idx) s.classList.add('done');
+    else if (i === idx) s.classList.add('on');
+  });
+}
+
+async function poll(){
+  const st = await get('/api/status?since='+S.since);
+  S.since = st.n || 0;
+
+  if (st.logs && st.logs.length){
+    const box = $('logs');
+    st.logs.forEach(t=>{ box.appendChild(el('div',null,t)); });
+    if (box.children.length > 900) while (box.children.length > 700) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  if (st.stage) paintSteps(st.stage);
+
+  if (st.meta && st.meta.tiles){
+    $('stats').hidden = false;
+    $('scopeHint').hidden = true;
+    $('stTiles').textContent = st.meta.tiles.toLocaleString();
+    $('stSize').innerHTML = st.meta.w + '<em>×</em>' + st.meta.h;
+    $('stRes').innerHTML = fmtRes(st.meta.res_m);
+    const big = st.meta.tiles > 8000;
+    $('warnBox').hidden = !big;
+    $('warnBox').textContent = big
+      ? ('L' + st.meta.level + ' 下共 ' + st.meta.tiles.toLocaleString() + ' 张瓦片，建议降低层级或缩小范围后再开始。')
+      : '';
+  }
+
+  if ((st.stage === 'download' || st.stage === 'watermark' || st.stage === 'mosaic' || st.stage === 'balance') && st.total){
+    $('barFill').classList.remove('indet');
+    const p = Math.min(100, Math.round(st.cur*100/st.total));
+    $('pct').innerHTML = p + '<small>%</small>';
+    $('barFill').style.width = p + '%';
+    const unit = st.stage === 'watermark' ? ' 步' : (st.stage === 'balance' ? ' 块' : ' 张');
+    $('pmeta').innerHTML = st.cur.toLocaleString()+' / '+st.total.toLocaleString()+unit+'<br>'+st.elapsed+' 秒';
+  } else if (!st.done && st.stage !== 'prepare'){
+    $('barFill').classList.add('indet');
+    $('pct').innerHTML = '<small style="font-size:20px;font-weight:600">处理中</small>';
+    $('pmeta').innerHTML = st.elapsed+' 秒';
+  }
+
+  if (st.done){
+    S.running = false;
+    paintSteps('finish');
+    $('stop').hidden = true; $('go').disabled = false;
+    $('barFill').classList.remove('indet');
+    $('warnBox').hidden = true;
+
+    if (st.error || st.cancelled){
+      $('badge').className = 'badge bad';
+      $('badge').textContent = st.cancelled ? '已停止' : '出错';
+      $('pct').innerHTML = '<small style="font-size:20px;font-weight:600">'+(st.cancelled?'已停止':'失败')+'</small>';
+      $('barFill').style.width = '100%';
+      $('barFill').style.background = 'var(--err)';
+      if (st.error) $('logs').appendChild(el('div', null, '错误：'+st.error));
+      $('logs').scrollTop = 999999;
+      return;
+    }
+
+    $('badge').className = 'badge';
+    $('badge').textContent = '完成';
+    $('pct').innerHTML = '100<small>%</small>';
+    $('barFill').style.width = '100%';
+    $('barFill').style.background = 'var(--ok)';
+    $('pmeta').innerHTML = st.elapsed + ' 秒';
+
+    $('doneCard').hidden = false;
+    $('doneTitle').textContent = '已完成';
+    $('donePath').textContent = st.out || '';
+    if (st.preview){
+      $('previewImg').src = '/api/preview?t=' + encodeURIComponent(TOKEN) + '&_=' + Date.now();
+      $('previewWrap').hidden = false;
+    } else {
+      $('previewWrap').hidden = true;
+    }
+    const ul = $('doneFiles'); ul.innerHTML='';
+    (st.files||[]).forEach(f=>{
+      const li = el('li');
+      const name = f.split(/[\\/]/).pop();
+      li.appendChild(el('b', null, name));
+      const sz = st.meta?.sizes?.[f];
+      const ext = (f.split('.').pop()||'').toUpperCase();
+      li.appendChild(el('span', null, sz ? (ext + ' · ' + sz) : ext));
+      ul.appendChild(li);
+    });
+    return;
+  }
+
+  setTimeout(poll, 700);
+}
+
+/* ---------- 事件 ---------- */
+$('tk').addEventListener('input', scheduleProbe);
+$('customUrl').addEventListener('input', scheduleProbe);
+$('eye').onclick = () => {
+  const i = $('tk');
+  i.type = i.type === 'password' ? 'text' : 'password';
+};
+$('kindSeg').onclick = e => {
+  const b = e.target.closest('button'); if (!b || b.disabled) return;
+  setKind(b.dataset.kind);
+};
+$('fmtSeg').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  [...$('fmtSeg').children].forEach(x=>x.setAttribute('aria-selected', String(x===b)));
+};
+['w','s','e','n'].forEach(id=>$(id).addEventListener('input', scheduleEstimate));
+$('watermark').addEventListener('change', scheduleEstimate);
+$('importVec').onclick = ()=> $('vecFile').click();
+$('vecFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  setHint('读取 '+f.name+'…');
+  const buf = await f.arrayBuffer();
+  let bin=''; const bytes=new Uint8Array(buf);
+  for (let i=0;i<bytes.length;i+=8192) bin += String.fromCharCode.apply(null, bytes.subarray(i,i+8192));
+  const r = await post('/api/scope', {name:f.name, b64:btoa(bin)});
+  if (r.error){ setHint(r.error, true); return; }
+  const b = r.bbox;
+  $('w').value=b[0]; $('s').value=b[1]; $('e').value=b[2]; $('n').value=b[3];
+  setHint('范围来自 '+(r.name||f.name)+(r.warning? '（'+r.warning+'）':''), !!r.warning);
+  estimate();
+  e.target.value = '';
+};
+$('go').onclick = start;
+$('stop').onclick = async ()=>{
+  $('stop').disabled = true;
+  await post('/api/cancel', {});
+  setTimeout(()=>{ $('stop').disabled=false; }, 1500);
+};
+$('openDir').onclick = ()=> post('/api/open', {});
+$('clearLog').onclick = ()=>{ $('logs').innerHTML=''; };
+$('quit').onclick = async ()=>{
+  if (!confirm('退出 MapForge？正在运行的任务会中断。')) return;
+  try { await post('/api/quit', {}); } catch(e){}
+  document.body.innerHTML =
+    '<div style="display:flex;height:100vh;align-items:center;justify-content:center;' +
+    'color:#8a8a92;font:14px -apple-system,system-ui">已退出，可以关闭此页面。</div>';
+};
+
+/* 刷新页面后接上正在跑的任务（或显示上次结果） */
+async function resume(){
+  const st = await get('/api/status?since=0');
+  if (!st.stage || st.stage === 'idle') return;
+  S.since = 0;
+  S.pin = true;
+  $('empty').hidden = true;
+  $('pcard').hidden = false;
+  $('logbox').hidden = false;
+  if (!st.done){
+    S.running = true;
+    $('go').disabled = true;
+    $('stop').hidden = false;
+    $('badge').className = 'badge live';
+    $('badge').textContent = '运行中';
+  }
+  paintSteps(st.stage);
+  poll();
+}
+
+boot().then(resume);
+</script>
+</body>
+</html>

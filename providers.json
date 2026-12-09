@@ -1,0 +1,73 @@
+{
+  "_说明": "这里只写服务地址。图层、样式、格式、层级、时相、坐标系全部从 GetCapabilities 自动识别。本文件不含任何许可密钥。kind 字段用于界面分类：image=影像 / vector=矢量 / label=注记。center 是探测权限用的参考点。",
+  "providers": [
+    {
+      "id": "tdt_national",
+      "name": "国家天地图",
+      "tk_param": "tk",
+      "center": [116.397, 39.908],
+      "datasets": [
+        {
+          "label": "影像 · 经纬度 EPSG:4490",
+          "url": "https://t0.tianditu.gov.cn/img_c/wmts",
+          "short": "tdt_img_c",
+          "kind": "image"
+        },
+        {
+          "label": "影像 · 墨卡托 EPSG:3857",
+          "url": "https://t0.tianditu.gov.cn/img_w/wmts",
+          "short": "tdt_img_w",
+          "kind": "image"
+        },
+        {
+          "label": "矢量 · 墨卡托",
+          "url": "https://t0.tianditu.gov.cn/vec_w/wmts",
+          "short": "tdt_vec_w",
+          "kind": "vector"
+        },
+        {
+          "label": "影像注记 · 墨卡托",
+          "url": "https://t0.tianditu.gov.cn/cia_w/wmts",
+          "short": "tdt_cia_w",
+          "kind": "label"
+        },
+        {
+          "label": "矢量注记 · 墨卡托",
+          "url": "https://t0.tianditu.gov.cn/cva_w/wmts",
+          "short": "tdt_cva_w",
+          "kind": "label"
+        }
+      ]
+    },
+    {
+      "id": "fjmap_2026",
+      "name": "天地图·福建 2026 历史影像",
+      "tk_param": "tk",
+      "tk_group": "fjmap",
+      "center": [119.296, 26.074],
+      "datasets": [
+        {
+          "label": "多时相历史影像（按月）",
+          "url": "https://s0.fjmap.net/img_fj_2026_his/wmts",
+          "short": "fj2026_his",
+          "kind": "image"
+        }
+      ]
+    },
+    {
+      "id": "fjmap_2025",
+      "name": "天地图·福建 2025 历史影像",
+      "tk_param": "tk",
+      "tk_group": "fjmap",
+      "center": [119.296, 26.074],
+      "datasets": [
+        {
+          "label": "多时相历史影像（按月）",
+          "url": "https://s0.fjmap.net/img_fj_2025_his/wmts",
+          "short": "fj2025_his",
+          "kind": "image"
+        }
+      ]
+    }
+  ]
+}

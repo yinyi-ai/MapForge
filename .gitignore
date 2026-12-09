@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+_work/
+out_demo/
+*.tif
+*.jpg
+*.png
+*.exe
+_backup*/
+patch*.json
+!docs/*.jpg
+!docs/*.png
