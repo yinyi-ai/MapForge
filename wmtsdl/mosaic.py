@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-"""瓦片拼接与地理参考输出（支持普通成图及带流式匀色/去水印的 BigTIFF）。"""
+"""瓦片拼接与地理参考输出（支持普通成图、流式匀色/去水印 BigTIFF、注记叠加与边界裁剪）。"""
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
@@ -51,29 +52,62 @@ def _georef(grid, c0, r0, px_w, px_h):
 
 def _paste_tile(canvas, path, pos):
     with Image.open(path) as tile_im:
-        if tile_im.mode in ("RGBA", "LA") or (tile_im.mode == "P" and "transparency" in tile_im.info):
+        if tile_im.mode == "RGB":
+            canvas.paste(tile_im, pos)
+        elif tile_im.mode in ("RGBA", "LA") or (tile_im.mode == "P" and "transparency" in tile_im.info):
             rgba = tile_im.convert("RGBA")
             canvas.paste(rgba, pos, mask=rgba.split()[-1])
         else:
             canvas.paste(tile_im.convert("RGB"), pos)
 
 
-def _assemble_rows(out_dir, grid, c0, c1, r_start, r_end):
+def _load_tile_for_paste(path):
+    with Image.open(path) as tile_im:
+        if tile_im.mode == "RGB":
+            return tile_im.copy(), None
+        if tile_im.mode in ("RGBA", "LA") or (tile_im.mode == "P" and "transparency" in tile_im.info):
+            rgba = tile_im.convert("RGBA")
+            return rgba, rgba.split()[-1]
+        return tile_im.convert("RGB"), None
+
+
+def _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=None):
     ts = grid.ts
-    W = (c1 - c0 + 1) * ts
+    cols = c1 - c0 + 1
+    W = cols * ts
     H = (r_end - r_start) * ts
     band = Image.new("RGB", (W, H), (255, 255, 255))
     miss = 0
+    items = []
     for ri, r in enumerate(range(r_start, r_end)):
         for ci, c in enumerate(range(c0, c1 + 1)):
+            if allow_tiles is not None and (c, r) not in allow_tiles:
+                continue
             p = _tile_path(out_dir, grid.L, c, r)
             if not p:
                 miss += 1
             else:
-                try:
-                    _paste_tile(band, p, (ci * ts, ri * ts))
-                except Exception:
+                items.append((p, ci * ts, ri * ts))
+    if len(items) >= 16:
+        def _dec(it):
+            p, x, y = it
+            try:
+                im, m = _load_tile_for_paste(p)
+                return True, im, m, x, y
+            except Exception:
+                return False, None, None, x, y
+        with ThreadPoolExecutor(max_workers=min(8, len(items))) as ex:
+            for ok, im, m, x, y in ex.map(_dec, items):
+                if ok:
+                    band.paste(im, (x, y), mask=m) if m is not None else band.paste(im, (x, y))
+                else:
                     miss += 1
+    else:
+        for p, x, y in items:
+            try:
+                _paste_tile(band, p, (x, y))
+            except Exception:
+                miss += 1
     return np.asarray(band, dtype=np.float32), miss
 
 
@@ -81,7 +115,47 @@ def _luma(arr_f32):
     return 0.299 * arr_f32[:, :, 0] + 0.587 * arr_f32[:, :, 1] + 0.114 * arr_f32[:, :, 2]
 
 
-def build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt):
+def apply_overlay(src, overlay_dir, grid, c0, c1, r0, r1, dst, quality=92, allow_tiles=None):
+    """把透明注记瓦片叠合到底图上。"""
+    im = Image.open(src).convert("RGB") if isinstance(src, str) else src.convert("RGB")
+    ts = grid.ts
+    for r in range(r0, r1 + 1):
+        for c in range(c0, c1 + 1):
+            if allow_tiles is not None and (c, r) not in allow_tiles:
+                continue
+            p = _tile_path(overlay_dir, grid.L, c, r)
+            if p:
+                try:
+                    _paste_tile(im, p, ((c - c0) * ts, (r - r0) * ts))
+                except Exception:
+                    pass
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    im.save(dst, quality=quality)
+    return dst
+
+
+def clip_image(src, grid, c0, c1, r0, r1, polygons, dst, quality=92, strip=1024):
+    """按行政区/矢量多边形对成图外围留白裁剪。"""
+    from . import regions
+    im = Image.open(src).convert("RGB") if isinstance(src, str) else src.convert("RGB")
+    W, H = im.size
+    px_polys = regions.polygons_to_pixels(polygons, grid, c0, r0)
+    if not px_polys:
+        if isinstance(src, str) and os.path.abspath(src) != os.path.abspath(dst):
+            im.save(dst, quality=quality)
+        return dst
+    out = Image.new("RGB", (W, H), (255, 255, 255))
+    for y0 in range(0, H, strip):
+        y1 = min(H, y0 + strip)
+        arr = np.asarray(im.crop((0, y0, W, y1)), dtype=np.uint8).copy()
+        regions.clip_strip(arr, px_polys, y0)
+        out.paste(Image.fromarray(arr), (0, y0))
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    out.save(dst, quality=quality)
+    return dst
+
+
+def build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt, allow_tiles=None):
     ts = grid.ts
     W = (c1 - c0 + 1) * ts
     H = (r1 - r0 + 1) * ts
@@ -96,6 +170,8 @@ def build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt):
     tiles = []
     for c in range(c0, c1 + 1):
         for r in range(r0, r1 + 1):
+            if allow_tiles is not None and (c, r) not in allow_tiles:
+                continue
             p = _tile_path(out_dir, grid.L, c, r)
             if p:
                 rel = os.path.relpath(p, os.path.dirname(dst_vrt)).replace("\\", "/")
@@ -119,10 +195,11 @@ def build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt):
 def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                   dst_vrt=None, preview_jpg=None,
                   do_balance=False, do_watermark=False,
+                  overlay_dir=None, clip_polygons=None, allow_tiles=None,
                   progress=None, stage_cb=None, cancel=None, log=print):
-    """低内存流式拼接：支持任意尺寸 BigTIFF，并支持流式分块匀色与多线程去水印。"""
     from . import balance as bal
     from . import geotiff
+    from . import regions
     from . import watermark_auto as wma
 
     ts = grid.ts
@@ -134,8 +211,8 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
     res = grid.span / ts
     wkt = _wkt_for(info)
     total = cols * rows
+    px_polys = regions.polygons_to_pixels(clip_polygons, grid, c0, r0) if clip_polygons else None
 
-    # ---- 阶段 1：流式统计匀色场 ----
     bal_field = None
     if do_balance:
         if stage_cb:
@@ -153,10 +230,9 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
             y1_b = min(H, (j + 1) * block)
             ra = r0 + y0_b // ts
             rb = min(r1 + 1, r0 + (y1_b + ts - 1) // ts)
-            arr_b, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb)
+            arr_b, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb, allow_tiles=allow_tiles)
             sy0 = y0_b - (ra - r0) * ts
-            sy1 = sy0 + (y1_b - y0_b)
-            sub_b = arr_b[sy0:sy1]
+            sub_b = arr_b[sy0:sy0 + (y1_b - y0_b)]
             for i in range(bw):
                 seg = sub_b[::2, i * block:min(W, (i + 1) * block):2]
                 if seg.size:
@@ -166,7 +242,6 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                 stage_cb("balance", j + 1, bh)
         bal_field = bal.compute_field(mean, std, sigma=2.0, strength=0.8, protect=True, log=log)
 
-    # ---- 阶段 2：流式抽样检测水印模板 ----
     wm_cfg = None
     if do_watermark:
         if stage_cb:
@@ -192,7 +267,7 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                 y0_b = b * dy
                 ra = r0 + y0_b // ts
                 rb = min(r1 + 1, r0 + (y0_b + dy + ts - 1) // ts)
-                arr_b, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb)
+                arr_b, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb, allow_tiles=allow_tiles)
                 sy0 = y0_b - (ra - r0) * ts
                 arr_b = arr_b[sy0:sy0 + dy]
                 if bal_field is not None:
@@ -214,7 +289,7 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                 sy0_img, sy1_img = max(0, Y - 4), min(H, Y + h + 4)
                 ra = r0 + sy0_img // ts
                 rb = min(r1 + 1, r0 + (sy1_img + ts - 1) // ts)
-                arr_s, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb)
+                arr_s, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb, allow_tiles=allow_tiles)
                 off_s = sy0_img - (ra - r0) * ts
                 arr_s = arr_s[off_s:off_s + (sy1_img - sy0_img)]
                 if bal_field is not None:
@@ -235,7 +310,6 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
             log("[水印] 跳过：%s" % e)
             wm_cfg = None
 
-    # ---- 阶段 3：流式拼接 + 应用匀色/去水印 + 写入 BigTIFF ----
     if stage_cb:
         stage_cb("mosaic", 0, total)
     prev_im = None
@@ -246,13 +320,29 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
 
     def _emit_row(tw, ri_abs, arr_row_f32):
         u8 = np.clip(arr_row_f32, 0, 255).astype(np.uint8)
+        row_im = Image.fromarray(u8)
+        if overlay_dir:
+            r_abs = r0 + ri_abs
+            for ci, c in enumerate(range(c0, c1 + 1)):
+                if allow_tiles is not None and (c, r_abs) not in allow_tiles:
+                    continue
+                ov_p = _tile_path(overlay_dir, grid.L, c, r_abs)
+                if ov_p:
+                    try:
+                        _paste_tile(row_im, ov_p, (ci * ts, 0))
+                    except Exception:
+                        pass
+            u8 = np.asarray(row_im, dtype=np.uint8)
+        if px_polys:
+            u8 = regions.clip_strip(u8.copy(), px_polys, ri_abs * ts)
+            row_im = Image.fromarray(u8)
         tw.write_strip(u8.tobytes())
         if prev_im is not None:
             pw, ph = prev_im.size
             py0 = int(round(ri_abs * ts * ph / H))
             py1 = min(ph, max(py0 + 1, int(round((ri_abs + 1) * ts * ph / H))))
             if py1 > py0:
-                prev_im.paste(Image.fromarray(u8).resize((pw, py1 - py0), Image.BILINEAR), (0, py0))
+                prev_im.paste(row_im.resize((pw, py1 - py0), Image.BILINEAR), (0, py0))
 
     miss = 0
     done_tiles = 0
@@ -263,7 +353,7 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                 for ri, r in enumerate(range(r0, r1 + 1)):
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError()
-                    arr_r, m_r = _assemble_rows(out_dir, grid, c0, c1, r, r + 1)
+                    arr_r, m_r = _assemble_rows(out_dir, grid, c0, c1, r, r + 1, allow_tiles=allow_tiles)
                     miss += m_r
                     if bal_field is not None:
                         y0_r = ri * ts
@@ -285,10 +375,10 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                     y_b0 = ri0 * ts
                     y_b1 = (r_end - r0) * ts
                     need_bot = (y + h + 28 > dy) and (r_end <= r1)
-                    arr_main, m_main = _assemble_rows(out_dir, grid, c0, c1, r_start, r_end)
+                    arr_main, m_main = _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=allow_tiles)
                     miss += m_main
                     if need_bot:
-                        arr_bot, _ = _assemble_rows(out_dir, grid, c0, c1, r_end, r_end + 1)
+                        arr_bot, _ = _assemble_rows(out_dir, grid, c0, c1, r_end, r_end + 1, allow_tiles=allow_tiles)
                         arr_fetch = np.concatenate([arr_main, arr_bot], axis=0)
                     else:
                         arr_fetch = arr_main
@@ -324,24 +414,20 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
         os.makedirs(os.path.dirname(os.path.abspath(preview_jpg)) or ".", exist_ok=True)
         prev_im.save(preview_jpg, quality=85)
     if dst_vrt:
-        build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt)
+        build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt, allow_tiles=allow_tiles)
 
     return {"path": dst_tif, "size": (W, H), "missing": miss, "kind": "bigtiff", "tiles": total - miss, "wm_done": done_wm}
 
 
-def mosaic(out_dir, info, grid, c0, c1, r0, r1, dst, quality=92, progress=None, tif=None):
+def mosaic(out_dir, info, grid, c0, c1, r0, r1, dst, quality=92, progress=None, tif=None, allow_tiles=None):
     ts = grid.ts
     W = (c1 - c0 + 1) * ts
     H = (r1 - r0 + 1) * ts
 
     if W > JPEG_LIMIT or H > JPEG_LIMIT:
         vrt = os.path.splitext(dst)[0] + ".vrt"
-        res = build_vrt(out_dir, info, grid, c0, c1, r0, r1, vrt)
-        res["note"] = ("尺寸 %dx%d 超过单张 JPEG 上限，已生成 VRT。\n"
-                       "QGIS 可直接打开；如需单文件 GeoTIFF：\n"
-                       "  gdal_translate -co BIGTIFF=YES -co COMPRESS=JPEG -co TILED=YES "
-                       "%s %s" % (W, H, os.path.basename(vrt),
-                                  os.path.splitext(os.path.basename(vrt))[0] + ".tif"))
+        res = build_vrt(out_dir, info, grid, c0, c1, r0, r1, vrt, allow_tiles=allow_tiles)
+        res["note"] = ("尺寸 %dx%d 超过单张 JPEG 上限，已生成 VRT。" % (W, H))
         return res
 
     canvas = Image.new("RGB", (W, H), (255, 255, 255))
@@ -351,6 +437,8 @@ def mosaic(out_dir, info, grid, c0, c1, r0, r1, dst, quality=92, progress=None, 
     for r in range(r0, r1 + 1):
         for c in range(c0, c1 + 1):
             n += 1
+            if allow_tiles is not None and (c, r) not in allow_tiles:
+                continue
             p = _tile_path(out_dir, grid.L, c, r)
             if not p:
                 miss += 1

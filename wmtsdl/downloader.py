@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""并发瓦片下载：断点续传、重试、限速、取消。"""
+"""并发瓦片下载：多域名分流、快速断点续传、自适应重试、取消。"""
 import os
 import random
 import threading
@@ -7,16 +7,24 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+from requests.adapters import HTTPAdapter
 
 UA = "wmtsdl/1.0 (WMTS tile downloader)"
+
+
+def _expand_hosts(url):
+    if "://t0.tianditu.gov.cn/" in url:
+        return [url.replace("://t0.tianditu.gov.cn/", "://t%d.tianditu.gov.cn/" % i, 1) for i in range(8)]
+    return [url]
 
 
 class Downloader:
     def __init__(self, url, layer, style, fmt, tilematrixset,
                  tk=None, tk_param="tk", time_value=None,
                  matrix_ids=None,
-                 workers=6, delay=0.08, retries=4, timeout=25):
+                 workers=16, delay=0.0, retries=4, timeout=25):
         self.url = url
+        self._urls = _expand_hosts(url)
         self.layer = layer
         self.style = style
         self.fmt = fmt
@@ -35,7 +43,9 @@ class Downloader:
         s = getattr(self._local, "sess", None)
         if s is None:
             s = requests.Session()
-            # 不设置浏览器 UA / Referer：服务器端许可的 key 带上这些反而会被拒
+            ad = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            s.mount("https://", ad)
+            s.mount("http://", ad)
             s.headers.update({"User-Agent": UA})
             self._local.sess = s
         return s
@@ -63,12 +73,15 @@ class Downloader:
         return requests.Request("GET", self.url, params=self.params(L, row, col)).prepare().url
 
     def fetch(self, L, row, col):
-        """返回 (ok, data, ext, msg)"""
         last = ""
+        n_hosts = len(self._urls)
+        base_idx = (col + row) % n_hosts
+        prms = self.params(L, row, col)
+        sess = self._session()
         for attempt in range(self.retries):
+            target_url = self._urls[(base_idx + attempt) % n_hosts]
             try:
-                r = self._session().get(self.url, params=self.params(L, row, col),
-                                        timeout=self.timeout)
+                r = sess.get(target_url, params=prms, timeout=self.timeout)
                 ct = (r.headers.get("Content-Type") or "").lower()
                 if r.status_code == 200 and "image" in ct:
                     if "png" in ct:
@@ -93,22 +106,67 @@ class Downloader:
                 last = "HTTP %d %s" % (r.status_code, ct)
             except requests.RequestException as e:
                 last = "网络异常：%s" % e
-            time.sleep((2 ** attempt) * 0.4 + random.random() * 0.3)
+            time.sleep((2 ** attempt) * 0.3 + random.random() * 0.25)
         return False, None, None, last
 
-    # ------------------------------------------------------------------
+    def _scan_existing(self, out_dir, level):
+        existing = set()
+        lvl_dir = os.path.join(out_dir, str(level))
+        if not os.path.isdir(lvl_dir):
+            return existing
+        try:
+            with os.scandir(lvl_dir) as it_c:
+                for ce in it_c:
+                    if not ce.is_dir():
+                        continue
+                    try:
+                        c_int = int(ce.name)
+                    except ValueError:
+                        continue
+                    with os.scandir(ce.path) as it_r:
+                        for re_ in it_r:
+                            if not re_.is_file():
+                                continue
+                            stem, ext = os.path.splitext(re_.name)
+                            if ext.lower() in (".jpg", ".png", ".img") and re_.stat().st_size > 0:
+                                try:
+                                    existing.add((c_int, int(stem)))
+                                except ValueError:
+                                    pass
+        except OSError:
+            pass
+        return existing
+
     def run(self, jobs, out_dir, level, progress=None, cancel=None, resume=True):
-        """jobs: [(col,row)]；返回 (ok, skip, fail, failed_list)"""
         os.makedirs(out_dir, exist_ok=True)
+        total = len(jobs)
         done = skip = fail = 0
         failed = []
-        total = len(jobs)
         lock = threading.Lock()
+        made_dirs = set()
+
+        if resume and total > 500:
+            existing = self._scan_existing(out_dir, level)
+            pending = []
+            for j in jobs:
+                if j in existing:
+                    skip += 1
+                else:
+                    pending.append(j)
+        else:
+            pending = list(jobs)
+
+        if not pending:
+            if progress:
+                progress(total, total, done, skip, fail)
+            return done, skip, fail, failed
+
+        step_cb = max(20, min(200, total // 100 or 20))
 
         def work(job):
             col, row = job
             d = os.path.join(out_dir, str(level), str(col))
-            if resume:
+            if resume and total <= 500:
                 for e in ("jpg", "png", "img"):
                     p = os.path.join(d, "%d.%s" % (row, e))
                     if os.path.exists(p) and os.path.getsize(p) > 0:
@@ -118,7 +176,10 @@ class Downloader:
                 time.sleep(self.delay)
             if ok:
                 try:
-                    os.makedirs(d, exist_ok=True)
+                    if d not in made_dirs:
+                        os.makedirs(d, exist_ok=True)
+                        with lock:
+                            made_dirs.add(d)
                     with open(os.path.join(d, "%d.%s" % (row, ext)), "wb") as f:
                         f.write(data)
                 except OSError as e:
@@ -127,8 +188,8 @@ class Downloader:
             return "fail", job, msg
 
         with ThreadPoolExecutor(max_workers=self.workers) as ex:
-            futs = {ex.submit(work, j): j for j in jobs}
-            n = 0
+            futs = {ex.submit(work, j): j for j in pending}
+            n = skip
             for fut in as_completed(futs):
                 if cancel is not None and cancel.is_set():
                     for f in futs:
@@ -145,7 +206,7 @@ class Downloader:
                         fail += 1
                         if len(failed) < 5000:
                             failed.append((job, msg))
-                if progress and (n % 20 == 0 or n == total):
+                if progress and (n % step_cb == 0 or n == total):
                     progress(n, total, done, skip, fail)
 
         return done, skip, fail, failed

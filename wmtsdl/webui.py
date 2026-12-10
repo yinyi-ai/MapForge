@@ -29,6 +29,7 @@ from . import capabilities as caps
 from . import downloader as dl
 from . import geotiff
 from . import mosaic as mos
+from . import regions
 from . import watermark_auto as wma
 
 
@@ -385,7 +386,15 @@ def run_job(cfg):
 
         g = info.grid(level)
         c0, c1, r0, r1 = g.bbox_to_tiles(w, s, e, n)
-        jobs = [(c, r) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
+        polygons = cfg.get("polygons") or []
+        do_clip = bool(cfg.get("clip")) and bool(polygons)
+        if do_clip:
+            jobs = regions.filter_tiles(g, c0, c1, r0, r1, polygons)
+            allow_tiles = set(jobs)
+            TASK.log("按行政/矢量边界裁剪：仅需 %d 张瓦片" % len(jobs))
+        else:
+            jobs = [(c, r) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
+            allow_tiles = None
         px_w = (c1 - c0 + 1) * info.tile_size
         px_h = (r1 - r0 + 1) * info.tile_size
         TASK.log("瓦片 %d 张，成图 %dx%d" % (len(jobs), px_w, px_h))
@@ -411,8 +420,8 @@ def run_job(cfg):
                           (info.styles[0] if info.styles else "default"),
                           caps.pick_format(info), info.tilematrixset,
                           tk=tk or None, tk_param=tk_param,
-                          time_value=tv or None, matrix_ids=info.matrix_id_map(), workers=int(cfg.get("workers") or 8),
-                          delay=float(cfg.get("delay") or 0.05),
+                          time_value=tv or None, matrix_ids=info.matrix_id_map(), workers=int(cfg.get("workers") or 16),
+                          delay=float(cfg["delay"]) if cfg.get("delay") is not None else 0.0,
                           retries=int(cfg.get("retries") or 4), timeout=30)
         last = [0.0]
 
@@ -437,6 +446,33 @@ def run_job(cfg):
                 TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
                 return
 
+        overlay_dir = None
+        ov_url = ds.get("overlay_url") or ""
+        if cfg.get("overlay") and ov_url:
+            try:
+                ov_info = get_caps(ov_url, "", tk=tk or None, tk_param=tk_param)
+                if level in ov_info.levels:
+                    TASK.log("下载叠加中文注记 (%s)…" % (ov_info.layer or "label"))
+                    TASK.set(stage="download", cur=0, total=len(jobs))
+                    d_ov = dl.Downloader(ov_url, ov_info.layer or "",
+                                         (ov_info.styles[0] if ov_info.styles else "default"),
+                                         caps.pick_format(ov_info), ov_info.tilematrixset,
+                                         tk=tk or None, tk_param=tk_param,
+                                         matrix_ids=ov_info.matrix_id_map(),
+                                         workers=int(cfg.get("workers") or 16),
+                                         delay=float(cfg["delay"]) if cfg.get("delay") is not None else 0.0,
+                                         retries=int(cfg.get("retries") or 4), timeout=30)
+                    ov_dir = os.path.join(work, "t_ov")
+                    d_ov.run(jobs, ov_dir, level, progress=progress, cancel=TASK.cancel)
+                    if TASK.cancel.is_set():
+                        TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
+                        return
+                    overlay_dir = ov_dir
+                else:
+                    TASK.log("注记图层最高支持 L%d，已跳过注记叠加" % max(ov_info.level_list))
+            except Exception as e:
+                TASK.log("注记叠加跳过：%s" % e)
+
         fmt = cfg.get("format") or "tiff"
         stream_mode = (px_w > mos.JPEG_LIMIT or px_h > mos.JPEG_LIMIT or px_w * px_h > STREAM_PIXELS)
         if stream_mode:
@@ -450,6 +486,9 @@ def run_job(cfg):
                 dst_vrt=vrt, preview_jpg=prev,
                 do_balance=bool(cfg.get("balance")),
                 do_watermark=bool(cfg.get("watermark")),
+                overlay_dir=overlay_dir,
+                clip_polygons=(polygons if do_clip else None),
+                allow_tiles=allow_tiles,
                 progress=lambda cur, tot: TASK.set(cur=cur, total=tot),
                 stage_cb=lambda st, cur, tot: TASK.set(stage=st, cur=cur, total=tot),
                 cancel=TASK.cancel, log=TASK.log,
@@ -471,7 +510,7 @@ def run_job(cfg):
             TASK.log("拼接中…")
             merged = os.path.join(work, "merged.jpg")
             r = mos.mosaic(os.path.join(work, "t"), info, g, c0, c1, r0, r1, merged,
-                           quality=int(cfg.get("quality") or 92))
+                           quality=int(cfg.get("quality") or 92), allow_tiles=allow_tiles)
             TASK.log("拼接完成 %dx%d（缺 %d 张）" % (r["size"][0], r["size"][1], r.get("missing", 0)))
             cur_jpg = merged
 
@@ -500,6 +539,18 @@ def run_job(cfg):
                 except Exception as e:
                     TASK.log("去水印跳过：%s" % e)
 
+            if overlay_dir:
+                TASK.log("叠加中文注记…")
+                ov_out = os.path.join(work, "overlaid.jpg")
+                mos.apply_overlay(cur_jpg, overlay_dir, g, c0, c1, r0, r1, ov_out,
+                                  quality=int(cfg.get("quality") or 92), allow_tiles=allow_tiles)
+                cur_jpg = ov_out
+            if do_clip:
+                TASK.log("按行政/矢量边界裁剪…")
+                cl_out = os.path.join(work, "clipped.jpg")
+                mos.clip_image(cur_jpg, g, c0, c1, r0, r1, polygons, cl_out,
+                               quality=int(cfg.get("quality") or 92))
+                cur_jpg = cl_out
             TASK.set(stage="export", cur=0, total=0)
             TASK.log("导出成果…")
             x0, y0, _, _ = mos._georef(g, c0, r0, 0, 0)
@@ -617,6 +668,26 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"error": str(e)}, 500)
 
+        if p == "/api/regions":
+            try:
+                q = (qs.get("q") or [""])[0].strip()
+                bound = (qs.get("bound") or [""])[0].strip()
+                adcode = (qs.get("adcode") or ["100000"])[0].strip()
+                if q:
+                    tk = (qs.get("tk") or [""])[0].strip() or resolve_tk(pick_provider("tdt_national") or {"id": "tdt_national"}, "")
+                    res = regions.search_tianditu(q, tk)
+                    scope_ad = (qs.get("scope_adcode") or [""])[0].strip()
+                    if scope_ad == "350000":
+                        b = res.get("bbox") or [0, 0, 0, 0]
+                        if b[2] < 115.5 or b[0] > 121.0 or b[3] < 23.3 or b[1] > 28.6:
+                            return self.send_json({"error": "「%s」不在当前服务商（福建省）覆盖范围内，请先将服务商切换为「国家天地图」" % res.get("name", q)}, 400)
+                    return self.send_json(dict({"ok": True}, **res))
+                if bound:
+                    return self.send_json(dict({"ok": True}, **regions.get_region_scope(bound)))
+                return self.send_json({"ok": True, "items": regions.list_children(adcode)})
+            except Exception as e:
+                return self.send_json({"error": str(e)}, 400)
+
         if p == "/api/services":
             provs = load_providers()
             conf = load_conf()
@@ -630,11 +701,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({
                 "providers": [{
                     "id": x["id"], "name": x["name"],
+                    "scope_adcode": x.get("scope_adcode") or "",
+                    "scope_name": x.get("scope_name") or "",
                     "center": x.get("center") or [116.4, 39.9],
                     "datasets": [{
                         "short": d.get("short") or d["label"],
                         "label": d["label"],
                         "kind": d.get("kind") or "image",
+                        "has_overlay": bool(d.get("overlay_url")),
                     } for d in x["datasets"]],
                 } for x in provs],
                 "tk": tk_out,
@@ -735,7 +809,11 @@ class Handler(BaseHTTPRequestHandler):
         w, s, e, n = _validate_bbox(body["bbox"])
         g = info.grid(L)
         c0, c1, r0, r1 = g.bbox_to_tiles(w, s, e, n)
-        tiles = (c1 - c0 + 1) * (r1 - r0 + 1)
+        polygons = body.get("polygons") or []
+        if body.get("clip") and polygons:
+            tiles = len(regions.filter_tiles(g, c0, c1, r0, r1, polygons))
+        else:
+            tiles = (c1 - c0 + 1) * (r1 - r0 + 1)
         ts = info.tile_size
         px_w, px_h = (c1 - c0 + 1) * ts, (r1 - r0 + 1) * ts
         self.send_json({"level": L, "tiles": tiles, "w": px_w, "h": px_h, "cols": [c0, c1], "rows": [r0, r1], "res_deg": g.res_deg(), "res_m": g.res_m((s + n) / 2.0), "mb": tiles * 0.03, "large_stream": px_w > mos.JPEG_LIMIT or px_h > mos.JPEG_LIMIT or px_w * px_h > STREAM_PIXELS})
@@ -807,6 +885,7 @@ class Handler(BaseHTTPRequestHandler):
             sc = vec.read_scope(tmp)
             self.send_json({
                 "ok": True, "bbox": list(sc.bbox),
+                "polygons": [[r] for r in sc.rings],
                 "warning": getattr(sc, "warning", "") or "",
                 "name": os.path.basename(name),
             })

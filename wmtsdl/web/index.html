@@ -224,7 +224,8 @@ details.adv .row{margin-top:10px}
           <label>内容</label>
           <div class="seg" id="kindSeg">
             <button data-kind="image" aria-selected="true">影像</button>
-            <button data-kind="vector">矢量</button>
+            <button data-kind="vector">矢量电子</button>
+            <button data-kind="terrain">地形</button>
             <button data-kind="label">注记</button>
             <button data-kind="custom">自定义</button>
           </div>
@@ -240,6 +241,10 @@ details.adv .row{margin-top:10px}
         <div class="field" id="layerField" hidden>
           <label>图层</label>
           <select id="customLayer"></select>
+        </div>
+        <div class="sw-row" id="overlayRow" hidden style="border:0;padding:0 0 10px">
+          <div><div class="t" style="font-size:12.5px">叠加中文注记</div><div class="d">自动将地名路网注记叠加到底图上</div></div>
+          <label class="switch"><input type="checkbox" id="overlay" checked><span class="sw"></span></label>
         </div>
         <div class="field">
           <label>许可密钥 (tk)</label>
@@ -259,6 +264,18 @@ details.adv .row{margin-top:10px}
     <div class="group">
       <div class="gh"><span>范围</span><em id="crsMeta"></em></div>
       <div class="card">
+        <div class="field">
+          <label>按行政区划选择（省 / 市 / 县）</label>
+          <div class="row" style="gap:6px">
+            <select id="regProv"><option value="">选择省份…</option></select>
+            <select id="regCity" disabled><option value="">地市…</option></select>
+            <select id="regCounty" disabled><option value="">区县…</option></select>
+          </div>
+          <div class="row" style="gap:6px;margin-top:6px">
+            <input type="text" id="regSearch" placeholder="或直接搜市县名，如 厦门市 / 同安区" style="height:34px;font-size:12.5px">
+            <button class="ghost" id="regSearchBtn" style="height:34px;padding:0 12px;flex:none;font-size:12.5px">查找</button>
+          </div>
+        </div>
         <div class="row">
           <div class="field"><label>西经 / W</label><input type="number" id="w" step="0.000001" value="118.05"></div>
           <div class="field"><label>东经 / E</label><input type="number" id="e" step="0.000001" value="118.57"></div>
@@ -269,7 +286,11 @@ details.adv .row{margin-top:10px}
         </div>
         <button class="ghost" id="importVec" style="width:100%;height:36px;margin-top:2px">导入矢量文件…</button>
         <input type="file" id="vecFile" accept=".geojson,.json,.shp,.dxf" hidden>
-        <div class="hint" id="scopeHint">填经纬度，或导入 GeoJSON / Shapefile / DXF 自动取外包范围</div>
+        <div class="hint" id="scopeHint">选择省/市/县、导入矢量文件，或直接填经纬度</div>
+        <div class="sw-row" style="border:0;padding:10px 0 0">
+          <div><div class="t" style="font-size:12.5px">按行政/矢量边界裁剪</div><div class="d">只下载轮廓内瓦片，边界外留白</div></div>
+          <label class="switch"><input type="checkbox" id="clipPoly" disabled><span class="sw"></span></label>
+        </div>
       </div>
     </div>
 
@@ -324,7 +345,8 @@ details.adv .row{margin-top:10px}
         <details class="adv">
           <summary>连接参数</summary>
           <div class="row">
-            <div class="field"><label>并发</label><input type="number" id="workers" value="8" min="1" max="32"></div>
+            <div class="field"><label>并发线程</label><input type="number" id="workers" value="16" min="1" max="64"></div>
+            <div class="field"><label>间隔(秒)</label><input type="number" id="delay" value="0" min="0" max="2" step="0.01"></div>
             <div class="field"><label>重试</label><input type="number" id="retries" value="4" min="0" max="10"></div>
           </div>
         </details>
@@ -412,7 +434,7 @@ async function post(p, body){
 
 const S = {
   providers:[], provider:null, kind:'image', dataset:null, layer:'',
-  info:null, level:0, usable:[], times:[], allTimes:[], timeSeq:0, tiles:0,
+  info:null, level:0, usable:[], times:[], allTimes:[], timeSeq:0, tiles:0, polygons:[], hasOverlay:false, allProvinces:[], curProvAdcode:'',
   running:false, since:0, skipped:[], pin:false,
   tkSaved:{}
 };
@@ -434,34 +456,43 @@ async function boot(){
   S.providers.forEach(p => {
     const o = el('option', null, p.name); o.value = p.id; sel.appendChild(o);
   });
-  // 优先福建
   const pref = S.providers.find(p => p.id.startsWith('fjmap')) || S.providers[0];
   if (pref) sel.value = pref.id;
   sel.onchange = () => selectProvider(sel.value);
-  selectProvider(sel.value);
+  await loadProvinces();
+  selectProvider(sel.value, true);
 }
 
-function selectProvider(id){
+function selectProvider(id, isInit){
   S.provider = S.providers.find(p => p.id === id) || null;
   if (!S.provider) return;
-  const tk = S.tkSaved[S.provider.id] || '';
-  $('tk').value = tk;
+  $('tk').value = S.tkSaved[S.provider.id] || '';
+  syncRegionScope(!!isInit);
   renderKinds();
 }
 
 function renderKinds(){
-  const seg = $('kindSeg');
   const kinds = new Set((S.provider?.datasets||[]).map(d=>d.kind));
-  [...seg.children].forEach(b=>{
-    const k = b.dataset.kind;
-    b.disabled = k!=='custom' && !kinds.has(k);
-  });
   let k = S.kind;
   if (k!=='custom' && !kinds.has(k)) k = [...kinds][0] || 'custom';
   setKind(k);
 }
 
 function setKind(k){
+  if (k !== 'custom'){
+    const hasHere = (S.provider?.datasets||[]).some(d=>d.kind===k);
+    if (!hasHere){
+      const target = S.providers.find(p => (p.datasets||[]).some(d=>d.kind===k));
+      if (target){
+        const curTk = $('tk').value.trim();
+        S.provider = target;
+        $('provider').value = target.id;
+        $('tk').value = S.tkSaved[target.id] || curTk || '';
+        syncRegionScope(false);
+        setHint('已自动切换到「' + target.name + '」以提供该类型地图');
+      }
+    }
+  }
   S.kind = k;
   S.layer = '';
   $('layerField').hidden = true;
@@ -470,16 +501,28 @@ function setKind(k){
   $('urlField').hidden = k!=='custom';
   if (k==='custom'){
     S.dataset = null;
+    S.hasOverlay = false;
+    $('overlayRow').hidden = true;
     $('svcMeta').textContent = '';
     if ($('customUrl').value.trim()) probe();
     else renderLevelsPlaceholder('输入 WMTS 地址后读取');
   } else {
+    const isImg = (k === 'image');
+    $('balance').checked = isImg;
+    $('watermark').checked = isImg;
     const list = (S.provider?.datasets||[]).filter(d=>d.kind===k);
     const sel = $('dataset');
     sel.innerHTML = '';
     list.forEach(d=>{ const o=el('option',null,d.label); o.value=d.short; sel.appendChild(o); });
-    sel.onchange = () => { S.dataset = sel.value; probe(); };
-    S.dataset = list[0]?.short || null;
+    const syncDs = () => {
+      S.dataset = sel.value;
+      const dsObj = list.find(d=>d.short===S.dataset);
+      S.hasOverlay = !!(dsObj && dsObj.has_overlay);
+      $('overlayRow').hidden = !S.hasOverlay;
+    };
+    sel.onchange = () => { syncDs(); probe(); };
+    if (list[0]) sel.value = list[0].short;
+    syncDs();
     if (S.dataset) probe(); else renderLevelsPlaceholder('该服务无此类内容');
   }
 }
@@ -608,7 +651,7 @@ async function probeTimes(){
     provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '',
     tk: $('tk').value.trim(),
     custom_url: S.kind==='custom'? $('customUrl').value.trim() : '',
-    level: S.level, bbox
+    level: S.level, bbox, clip: $('clipPoly').checked, polygons: S.polygons
   });
   if (seq !== S.timeSeq) return;
   if (r.error){ hint.textContent = r.error; hint.classList.add('warn'); return; }
@@ -710,10 +753,14 @@ async function start(){
     time: $('time').value || '',
     balance: $('balance').checked,
     watermark: $('watermark').checked,
+    overlay: $('overlay').checked && S.hasOverlay,
+    clip: $('clipPoly').checked,
+    polygons: S.polygons,
     format: $('fmtSeg').querySelector('[aria-selected=true]').dataset.fmt,
     out: $('outDir').value.trim(),
     name: $('outName').value.trim(),
-    workers: parseInt($('workers').value||'8',10),
+    workers: parseInt($('workers').value||'16',10),
+    delay: parseFloat($('delay').value||'0'),
     retries: parseInt($('retries').value||'4',10)
   };
 
@@ -848,7 +895,111 @@ $('fmtSeg').onclick = e => {
   const b = e.target.closest('button'); if (!b) return;
   [...$('fmtSeg').children].forEach(x=>x.setAttribute('aria-selected', String(x===b)));
 };
-['w','s','e','n'].forEach(id=>$(id).addEventListener('input', scheduleEstimate));
+['w','s','e','n'].forEach(id=>$(id).addEventListener('input', ()=>{ S.polygons=[]; $('clipPoly').checked=false; $('clipPoly').disabled=true; scheduleEstimate(); }));
+$('clipPoly').addEventListener('change', estimate);
+
+async function loadProvinces(){
+  const r = await get('/api/regions?adcode=100000&t=' + encodeURIComponent(TOKEN));
+  if (r.ok) S.allProvinces = r.items || [];
+}
+async function syncRegionScope(isInit){
+  const p = $('regProv'), city = $('regCity'), cty = $('regCounty');
+  const scopeAd = S.provider?.scope_adcode || '';
+  if (scopeAd){
+    const items = S.allProvinces.filter(it=>it.adcode===scopeAd);
+    const label = S.provider?.scope_name || (items[0]?.name || '福建省');
+    p.innerHTML = '';
+    const o = el('option', null, label); o.value = scopeAd; p.appendChild(o);
+    p.value = scopeAd;
+    p.disabled = true;
+    const needReload = !isInit && S.curProvAdcode !== scopeAd;
+    if (S.curProvAdcode !== scopeAd || city.disabled){
+      S.curProvAdcode = scopeAd;
+      city.innerHTML = '<option value="">地市…</option>'; city.disabled = true;
+      cty.innerHTML = '<option value="">区县…</option>'; cty.disabled = true;
+      if (needReload) await applyRegion(scopeAd, label);
+      const rc = await get('/api/regions?adcode=' + encodeURIComponent(scopeAd) + '&t=' + encodeURIComponent(TOKEN));
+      if (rc.ok && (rc.items||[]).length){
+        city.innerHTML = '<option value="">全省范围…</option>';
+        rc.items.forEach(it=>{ const co=el('option',null,it.name); co.value=it.adcode; co.dataset.cn=it.children_num; city.appendChild(co); });
+        city.disabled = false;
+      }
+    }
+  } else {
+    p.disabled = false;
+    const prev = S.curProvAdcode;
+    p.innerHTML = '<option value="">选择省份…</option>';
+    S.allProvinces.forEach(it=>{ const o=el('option',null,it.name); o.value=it.adcode; o.dataset.cn=it.children_num; p.appendChild(o); });
+    if (prev && S.allProvinces.some(it=>it.adcode===prev)) p.value = prev;
+  }
+}
+async function applyRegion(adcode, label){
+  if (!adcode) return;
+  setHint('读取 ' + label + ' 边界…');
+  const r = await get('/api/regions?bound=' + encodeURIComponent(adcode) + '&t=' + encodeURIComponent(TOKEN));
+  if (!r.ok){ setHint(r.error || '边界获取失败', true); return; }
+  const b = r.bbox;
+  $('w').value=b[0].toFixed(6); $('s').value=b[1].toFixed(6); $('e').value=b[2].toFixed(6); $('n').value=b[3].toFixed(6);
+  S.polygons = r.polygons || [];
+  $('clipPoly').disabled = !S.polygons.length;
+  setHint('范围来自 ' + label + (r.name && !label.includes(r.name) ? ' · ' + r.name : ''));
+  estimate(); scheduleProbeTimes();
+}
+$('regProv').onchange = async () => {
+  const ad = $('regProv').value;
+  S.curProvAdcode = ad;
+  const pname = $('regProv').selectedOptions[0]?.textContent || '';
+  const city = $('regCity'), cty = $('regCounty');
+  city.innerHTML = '<option value="">地市…</option>'; city.disabled = true;
+  cty.innerHTML = '<option value="">区县…</option>'; cty.disabled = true;
+  if (!ad) return;
+  await applyRegion(ad, pname);
+  const r = await get('/api/regions?adcode=' + encodeURIComponent(ad) + '&t=' + encodeURIComponent(TOKEN));
+  if (r.ok && (r.items||[]).length){
+    city.innerHTML = '<option value="">全省范围…</option>';
+    r.items.forEach(it=>{ const o=el('option',null,it.name); o.value=it.adcode; o.dataset.cn=it.children_num; city.appendChild(o); });
+    city.disabled = false;
+  }
+};
+$('regCity').onchange = async () => {
+  const ad = $('regCity').value;
+  const pname = $('regProv').selectedOptions[0]?.textContent || '';
+  const cname = $('regCity').selectedOptions[0]?.textContent || '';
+  const cty = $('regCounty');
+  cty.innerHTML = '<option value="">区县…</option>'; cty.disabled = true;
+  if (!ad){ await applyRegion($('regProv').value, pname); return; }
+  await applyRegion(ad, pname + ' · ' + cname);
+  const cn = parseInt($('regCity').selectedOptions[0]?.dataset.cn || '0', 10);
+  if (cn === 0) return;
+  const r = await get('/api/regions?adcode=' + encodeURIComponent(ad) + '&t=' + encodeURIComponent(TOKEN));
+  if (r.ok && (r.items||[]).length){
+    cty.innerHTML = '<option value="">全市范围…</option>';
+    r.items.forEach(it=>{ const o=el('option',null,it.name); o.value=it.adcode; cty.appendChild(o); });
+    cty.disabled = false;
+  }
+};
+$('regCounty').onchange = async () => {
+  const ad = $('regCounty').value;
+  const pname = $('regProv').selectedOptions[0]?.textContent || '';
+  const cname = $('regCity').selectedOptions[0]?.textContent || '';
+  const dname = $('regCounty').selectedOptions[0]?.textContent || '';
+  if (!ad){ await applyRegion($('regCity').value, pname + ' · ' + cname); return; }
+  await applyRegion(ad, pname + ' · ' + cname + ' · ' + dname);
+};
+$('regSearchBtn').onclick = async () => {
+  const q = $('regSearch').value.trim(); if (!q) return;
+  setHint('查找行政区「' + q + '」…');
+  const sc = S.provider?.scope_adcode || '';
+  const r = await get('/api/regions?q=' + encodeURIComponent(q) + '&scope_adcode=' + encodeURIComponent(sc) + '&tk=' + encodeURIComponent($('tk').value.trim()) + '&t=' + encodeURIComponent(TOKEN));
+  if (!r.ok){ setHint(r.error || '查找失败', true); return; }
+  const b = r.bbox;
+  $('w').value=b[0].toFixed(6); $('s').value=b[1].toFixed(6); $('e').value=b[2].toFixed(6); $('n').value=b[3].toFixed(6);
+  S.polygons = r.polygons || [];
+  $('clipPoly').disabled = !S.polygons.length;
+  setHint('范围来自 ' + (r.name || q));
+  estimate(); scheduleProbeTimes();
+};
+$('regSearch').addEventListener('keydown', e=>{ if (e.key === 'Enter'){ e.preventDefault(); $('regSearchBtn').click(); } });
 $('watermark').addEventListener('change', scheduleEstimate);
 $('importVec').onclick = ()=> $('vecFile').click();
 $('vecFile').onchange = async e => {
@@ -861,8 +1012,10 @@ $('vecFile').onchange = async e => {
   if (r.error){ setHint(r.error, true); return; }
   const b = r.bbox;
   $('w').value=b[0]; $('s').value=b[1]; $('e').value=b[2]; $('n').value=b[3];
+  S.polygons = r.polygons || [];
+  $('clipPoly').disabled = !S.polygons.length;
   setHint('范围来自 '+(r.name||f.name)+(r.warning? '（'+r.warning+'）':''), !!r.warning);
-  estimate();
+  estimate(); scheduleProbeTimes();
   e.target.value = '';
 };
 $('go').onclick = start;
