@@ -28,6 +28,8 @@ from . import balance as bal
 from . import capabilities as caps
 from . import downloader as dl
 from . import geotiff
+from . import grid as gridmod
+from . import mbtiles
 from . import mosaic as mos
 from . import regions
 from . import watermark_auto as wma
@@ -45,6 +47,33 @@ CONF_PATH = os.path.join(os.path.expanduser("~"), ".wmtsdl", "config.json")
 TOKEN = secrets.token_urlsafe(18)
 _CAPS_CACHE = {}
 _TIME_CACHE = {}
+_PROXY_CACHE = {}
+_RAW_TILE_CACHE = {}
+_PROXY_DL_CACHE = {}
+_INFLIGHT = {}
+_PROXY_SEM = threading.Semaphore(16)
+_FJ_SEM = threading.Semaphore(6)
+_BYE_TIMER = None
+_BYE_LOCK = threading.Lock()
+
+def _cancel_bye():
+    global _BYE_TIMER
+    with _BYE_LOCK:
+        if _BYE_TIMER is not None:
+            _BYE_TIMER.cancel()
+            _BYE_TIMER = None
+
+def _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy):
+    key = (url_str, info_obj.layer or "", time_v or "", tk_str or "", proxy or "")
+    with _CAPS_LOCK:
+        d_obj = _PROXY_DL_CACHE.get(key)
+    if d_obj is None:
+        d_obj = dl.Downloader(url_str, info_obj.layer or "", (info_obj.styles[0] if info_obj.styles else "default"), caps.pick_format(info_obj), info_obj.tilematrixset, tk=tk_str or None, tk_param=tk_prm, time_value=time_v or None, matrix_ids=info_obj.matrix_id_map(), proxy=proxy, workers=1, delay=0, retries=2, timeout=7)
+        with _CAPS_LOCK:
+            if len(_PROXY_DL_CACHE) > 64:
+                _PROXY_DL_CACHE.clear()
+            _PROXY_DL_CACHE[key] = d_obj
+    return d_obj
 _CAPS_LOCK = threading.Lock()
 STREAM_PIXELS = 500_000_000
 
@@ -119,14 +148,17 @@ def resolve_tk(provider, given=""):
         return tks.get(provider["id"]) or tks.get(_tk_key(provider)) or ""
     return tks.get(provider) or ""
 
-def get_caps(url, layer="", tk=None, tk_param="tk", refresh=False):
+def get_caps(url, layer="", tk=None, tk_param="tk", refresh=False, proxy=None, xyz_cfg=None):
+    if "{z}" in url.lower() and "{x}" in url.lower():
+        return caps.make_xyz_info(url, **(xyz_cfg or {}))
     key = (url.rstrip("?"), layer or "")
     if not refresh:
         with _CAPS_LOCK:
             hit = _CAPS_CACHE.get(key)
         if hit is not None:
             return hit
-    info = caps.fetch_capabilities(url, layer, tk=tk, tk_param=tk_param, refresh=refresh)
+    first_tk = dl._parse_tks(tk)[0] if tk else None
+    info = caps.fetch_capabilities(url, layer, tk=first_tk, tk_param=tk_param, refresh=refresh, proxy=proxy)
     with _CAPS_LOCK:
         _CAPS_CACHE[key] = info
     return info
@@ -210,14 +242,16 @@ RUN_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------- 探测
 def probe_levels(info, url, tk, tk_param, time_value, center,
-                 workers=8, timeout=12):
-    """逐个层级取一张瓦片，判断这把 tk 实际能下到哪一级。"""
+                 workers=18, timeout=6, proxy=None):
     lon, lat = center
+    if getattr(info, "is_xyz", False):
+        return [{"l": L, "state": "ok", "res": info.grid(L).res_deg(), "res_m": info.grid(L).res_m(lat), "msg": ""} for L in info.level_list], list(info.level_list)
     style = info.styles[0] if info.styles else "default"
     d = dl.Downloader(url, info.layer or "", style, caps.pick_format(info),
                       info.tilematrixset, tk=tk or None, tk_param=tk_param,
-                      time_value=time_value or None, matrix_ids=info.matrix_id_map(), workers=1, delay=0,
-                      retries=1, timeout=timeout)
+                      time_value=time_value or None,
+                      matrix_ids=info.matrix_id_map(), proxy=proxy,
+                      workers=1, delay=0, retries=1, timeout=timeout)
 
     def one(L):
         try:
@@ -331,6 +365,29 @@ def _validate_bbox(bbox):
     return w, s, e, n
 
 
+def _tiles_from_picked(g, info, level, picked_tiles):
+    jobs_set = set()
+    for pt in picked_tiles or []:
+        try:
+            pz, px, py = int(pt[0]), int(pt[1]), int(pt[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if getattr(info, "crs_kind", "geo") == "merc" and level >= pz and (level - pz) <= 10:
+            dz = level - pz
+            c_a, c_b = px << dz, ((px + 1) << dz) - 1
+            r_a, r_b = py << dz, ((py + 1) << dz) - 1
+            for r in range(r_a, r_b + 1):
+                for c in range(c_a, c_b + 1):
+                    jobs_set.add((c, r))
+        else:
+            gm = gridmod.Grid(gridmod.MERC, pz, 256)
+            tw, ts, te, tn = gm.tile_bounds(px, py)
+            tc0, tc1, tr0, tr1 = g.bbox_to_tiles(tw, ts, te, tn)
+            for r in range(tr0, tr1 + 1):
+                for c in range(tc0, tc1 + 1):
+                    jobs_set.add((c, r))
+    return sorted(jobs_set, key=lambda cr: (cr[1], cr[0]))
+
 def run_job(cfg):
     try:
         TASK.reset()
@@ -353,9 +410,11 @@ def run_job(cfg):
 
         tk = resolve_tk(provider, cfg.get("tk") or "")
         tk_param = provider.get("tk_param", "tk")
+        proxy = (cfg.get("proxy") or "").strip() or None
         want_layer = (cfg.get("layer") or "").strip()
+        xyz_cfg = {"min_l": ds.get("min_level", 1), "max_l": ds.get("max_level", 18), "fmt": ds.get("fmt", "png"), "title": ds["label"]} if (ds.get("xyz") or "{z}" in ds["url"].lower()) else None
         TASK.log("服务：%s / %s" % (provider["name"], ds["label"]))
-        info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=tk_param, refresh=False)
+        info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=tk_param, refresh=False, proxy=proxy, xyz_cfg=xyz_cfg)
         TASK.log("图层 %s，层级 L%d–L%d，%s" % (
             info.layer or "-", min(info.level_list), max(info.level_list),
             "经纬度" if info.crs_kind == "geo" else "墨卡托"))
@@ -386,9 +445,14 @@ def run_job(cfg):
 
         g = info.grid(level)
         c0, c1, r0, r1 = g.bbox_to_tiles(w, s, e, n)
+        picked_tiles = cfg.get("picked_tiles") or []
         polygons = cfg.get("polygons") or []
         do_clip = bool(cfg.get("clip")) and bool(polygons)
-        if do_clip:
+        if picked_tiles:
+            jobs = _tiles_from_picked(g, info, level, picked_tiles)
+            allow_tiles = set(jobs)
+            TASK.log("按自选瓦片区域：共 %d 张瓦片" % len(jobs))
+        elif do_clip:
             jobs = regions.filter_tiles(g, c0, c1, r0, r1, polygons)
             allow_tiles = set(jobs)
             TASK.log("按行政/矢量边界裁剪：仅需 %d 张瓦片" % len(jobs))
@@ -420,9 +484,10 @@ def run_job(cfg):
                           (info.styles[0] if info.styles else "default"),
                           caps.pick_format(info), info.tilematrixset,
                           tk=tk or None, tk_param=tk_param,
-                          time_value=tv or None, matrix_ids=info.matrix_id_map(), workers=int(cfg.get("workers") or 16),
+                          time_value=tv or None, matrix_ids=info.matrix_id_map(), proxy=proxy,
+                          workers=int(cfg.get("workers") or 16),
                           delay=float(cfg["delay"]) if cfg.get("delay") is not None else 0.0,
-                          retries=int(cfg.get("retries") or 4), timeout=30)
+                          retries=int(cfg.get("retries") or 4), timeout=30, log=TASK.log)
         last = [0.0]
 
         def progress(cur, total, ok, skip, fail):
@@ -474,6 +539,45 @@ def run_job(cfg):
                 TASK.log("注记叠加跳过：%s" % e)
 
         fmt = cfg.get("format") or "tiff"
+        if fmt == "mbtiles":
+            min_l = max(min(info.level_list), min(level, int(cfg.get("min_level") or level)))
+            TASK.log("打包 MBTiles：L%d ~ L%d" % (min_l, level))
+            lvl_ranges = []
+            for Lz in range(min_l, level + 1):
+                gz = info.grid(Lz)
+                zc0, zc1, zr0, zr1 = gz.bbox_to_tiles(w, s, e, n)
+                if picked_tiles:
+                    zjobs = _tiles_from_picked(gz, info, Lz, picked_tiles)
+                elif do_clip:
+                    zjobs = regions.filter_tiles(gz, zc0, zc1, zr0, zr1, polygons)
+                else:
+                    zjobs = [(c, r) for r in range(zr0, zr1 + 1) for c in range(zc0, zc1 + 1)]
+                if Lz < level:
+                    TASK.set(stage="download", cur=0, total=len(zjobs))
+                    TASK.log("下载 L%d（%d 张）…" % (Lz, len(zjobs)))
+                    d.run(zjobs, os.path.join(work, "t"), Lz, progress=progress, cancel=TASK.cancel)
+                    if TASK.cancel.is_set():
+                        TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
+                        return
+                    if overlay_dir and ov_url:
+                        ov_i = get_caps(ov_url, "", tk=tk or None, tk_param=tk_param, proxy=proxy)
+                        if Lz in ov_i.levels:
+                            d_ov.run(zjobs, overlay_dir, Lz, cancel=TASK.cancel)
+                lvl_ranges.append((Lz, gz, zc0, zc1, zr0, zr1, zjobs))
+            TASK.set(stage="export", cur=0, total=sum(len(x[-1]) for x in lvl_ranges))
+            TASK.log("写入 MBTiles 离线包…")
+            mb_path = os.path.join(dst_dir, name + ".mbtiles")
+            mbtiles.build_mbtiles(os.path.join(work, "t"), info, lvl_ranges, mb_path, name=name, bbox=[w, s, e, n], overlay_dir=overlay_dir, progress=lambda c, t: TASK.set(cur=c, total=t), cancel=TASK.cancel)
+            if TASK.cancel.is_set():
+                TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
+                return
+            files = [mb_path]
+            sizes = {mb_path: _fmt_size(os.path.getsize(mb_path))} if os.path.exists(mb_path) else {}
+            meta = dict(TASK.meta)
+            meta["sizes"] = sizes
+            TASK.set(files=files, preview_file="", out=dst_dir, meta=meta, done=True, t1=time.time())
+            TASK.log("MBTiles 导出完成，用时 %.0f 秒" % ((TASK.t1 or time.time()) - TASK.t0))
+            return
         stream_mode = (px_w > mos.JPEG_LIMIT or px_h > mos.JPEG_LIMIT or px_w * px_h > STREAM_PIXELS)
         if stream_mode:
             TASK.set(stage="mosaic", cur=0, total=len(jobs))
@@ -631,11 +735,17 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        _cancel_bye()
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         p = u.path
 
         if p in ("/", "/index.html"):
+            if (qs.get("t") or [""])[0] != TOKEN:
+                self.send_response(302)
+                self.send_header("Location", "/?t=" + TOKEN)
+                self.end_headers()
+                return
             return self.send_file(os.path.join(WEB_DIR, "index.html"),
                                   "text/html; charset=utf-8")
         if p == "/favicon.ico":
@@ -651,6 +761,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             return self.send_json(TASK.snap(since))
+
+        if p == "/api/tile_proxy":
+            return self._handle_tile_proxy(qs)
 
         if p == "/api/preview":
             src = TASK.preview_file
@@ -707,9 +820,15 @@ class Handler(BaseHTTPRequestHandler):
                     "datasets": [{
                         "short": d.get("short") or d["label"],
                         "label": d["label"],
+                        "url": d.get("url") or "",
                         "kind": d.get("kind") or "image",
                         "has_overlay": bool(d.get("overlay_url")),
+                        "xyz": bool(d.get("xyz")),
+                        "min_level": d.get("min_level", 1),
+                        "max_level": d.get("max_level", 18),
+                        "fmt": d.get("fmt", "png"),
                     } for d in x["datasets"]],
+                    "tk_param": x.get("tk_param", "tk"),
                 } for x in provs],
                 "tk": tk_out,
                 "desktop": desktop,
@@ -740,6 +859,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/open": self.api_open,
                 "/api/save_tk": self.api_save_tk,
                 "/api/scope": self.api_scope,
+                "/api/bye": self.api_bye,
+                "/api/bye": self.api_bye,
                 "/api/quit": self.api_quit,
             }.get(u.path)
             if not fn:
@@ -750,11 +871,253 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": str(e)}, 500)
 
     # ---- API
+    def _handle_tile_proxy(self, qs):
+        try:
+            z = max(0, min(18, int((qs.get("z") or ["4"])[0])))
+            x = max(0, min((1 << z) - 1, int((qs.get("x") or ["0"])[0])))
+            y = max(0, min((1 << z) - 1, int((qs.get("y") or ["0"])[0])))
+        except ValueError:
+            return self._send(400, b"bad z/x/y", "text/plain")
+
+        pid = (qs.get("provider") or [""])[0].strip()
+        ds_id = (qs.get("dataset") or [""])[0].strip()
+        cu = (qs.get("custom_url") or [""])[0].strip()
+        want_layer = (qs.get("layer") or [""])[0].strip()
+        tv = (qs.get("time") or [""])[0].strip()
+        ov_on = (qs.get("overlay") or ["0"])[0] == "1"
+        kind_q = (qs.get("kind") or ["image"])[0]
+        proxy = (qs.get("proxy") or [""]).strip() if isinstance(qs.get("proxy"), str) else ((qs.get("proxy") or [""])[0].strip() or None)
+        tk_raw = (qs.get("tk") or [""])[0].strip()
+
+        prov = pick_provider(pid) if pid and not cu else None
+        ds = pick_dataset(prov, ds_id) if prov and ds_id else None
+        if not tk_raw and prov:
+            tk_raw = resolve_tk(prov, "")
+        first_tk = dl._parse_tks(tk_raw)[0] if tk_raw else ""
+
+        ckey = (cu or pid, ds_id, want_layer, tv, ov_on, kind_q, first_tk[:8] if first_tk else "", proxy or "", z, x, y)
+        with _CAPS_LOCK:
+            hit = _PROXY_CACHE.get(ckey)
+        if hit is not None:
+            return self._send(200, hit[0], hit[1])
+
+        from PIL import Image
+        def _tile_ok(raw_bytes, allow_blank=False):
+            if not raw_bytes or len(raw_bytes) < 100:
+                return False
+            if allow_blank:
+                return True
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as tim:
+                    if tim.mode in ("RGBA", "LA") or (tim.mode == "P" and "transparency" in tim.info):
+                        lo, hi = tim.convert("RGBA").getchannel("A").getextrema()
+                        if hi == 0:
+                            return False
+                    ext = tim.convert("RGB").getextrema()
+                    if all(lo == hi and lo in (0, 255) for lo, hi in ext):
+                        return False
+            except Exception:
+                return False
+            return True
+
+        def _fetch_one(d_obj, url_k, tv_k, L, row, col, allow_blank=False):
+            rk = (url_k, tv_k or "", L, row, col)
+            with _CAPS_LOCK:
+                cached = _RAW_TILE_CACHE.get(rk)
+            if cached is not None:
+                return cached
+            with _CAPS_LOCK:
+                ev = _INFLIGHT.get(rk)
+                is_owner = (ev is None)
+                if is_owner:
+                    ev = threading.Event()
+                    _INFLIGHT[rk] = ev
+            if not is_owner:
+                ev.wait(timeout=15)
+                with _CAPS_LOCK:
+                    return _RAW_TILE_CACHE.get(rk)
+            data_out = None
+            try:
+                sem = _FJ_SEM if "fjmap.net" in url_k else _PROXY_SEM
+                with sem:
+                    ok, data, ext, _ = d_obj.fetch(L, row, col)
+                if ok and _tile_ok(data, allow_blank=allow_blank):
+                    data_out = data
+                    with _CAPS_LOCK:
+                        if len(_RAW_TILE_CACHE) > 800:
+                            _RAW_TILE_CACHE.clear()
+                        _RAW_TILE_CACHE[rk] = data_out
+            finally:
+                with _CAPS_LOCK:
+                    _INFLIGHT.pop(rk, None)
+                ev.set()
+            return data_out
+
+        def _crop_subtile(raw_bytes, dz, tx, ty):
+            sc = 1 << dz
+            sub = 256.0 / sc
+            sx = (tx & (sc - 1)) * sub
+            sy = (ty & (sc - 1)) * sub
+            with Image.open(io.BytesIO(raw_bytes)) as tim:
+                im = tim.convert("RGB").crop((sx, sy, sx + sub, sy + sub)).resize((256, 256), Image.BILINEAR)
+                ob = io.BytesIO()
+                im.save(ob, format="JPEG", quality=86)
+                return ob.getvalue(), "image/jpeg"
+
+        def _compose_merc_or_geo(url_str, info_obj, time_v, tk_str, tk_prm, ov_url_str=None):
+            if not info_obj.levels:
+                return None
+            min_l, max_l = min(info_obj.level_list), max(info_obj.level_list)
+            is_lbl = (kind_q == "label")
+            if info_obj.crs_kind == "merc":
+                if z < min_l:
+                    return None
+                d0 = _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy)
+                ov_i = None
+                if ov_url_str:
+                    try:
+                        ov_i = get_caps(ov_url_str, "", tk=tk_str or None, tk_param=tk_prm, proxy=proxy)
+                    except Exception:
+                        ov_i = None
+                if z > max_l:
+                    dz = z - max_l
+                    if dz > 5:
+                        return None
+                    b0 = _fetch_one(d0, url_str, time_v, max_l, y >> dz, x >> dz, allow_blank=is_lbl)
+                    if not b0:
+                        return None
+                    b0 = _crop_subtile(b0, dz, x, y)[0]
+                    b1 = None
+                    if ov_i and z in ov_i.levels:
+                        d1 = _get_proxy_dl(ov_url_str, ov_i, None, tk_str, tk_prm, proxy)
+                        b1 = _fetch_one(d1, ov_url_str, None, z, y, x, allow_blank=True)
+                elif ov_i and z in ov_i.levels:
+                    d1 = _get_proxy_dl(ov_url_str, ov_i, None, tk_str, tk_prm, proxy)
+                    with ThreadPoolExecutor(max_workers=2) as ex:
+                        f0 = ex.submit(_fetch_one, d0, url_str, time_v, z, y, x, is_lbl)
+                        f1 = ex.submit(_fetch_one, d1, ov_url_str, None, z, y, x, True)
+                        b0, b1 = f0.result(), f1.result()
+                else:
+                    b0 = _fetch_one(d0, url_str, time_v, z, y, x, allow_blank=is_lbl)
+                    b1 = None
+                if not b0:
+                    return None
+                if b1:
+                    try:
+                        im0 = Image.open(io.BytesIO(b0)).convert("RGB")
+                        im1 = Image.open(io.BytesIO(b1))
+                        if im1.mode in ("RGBA", "LA") or (im1.mode == "P" and "transparency" in im1.info):
+                            rg = im1.convert("RGBA")
+                            im0.paste(rg, (0, 0), mask=rg.split()[-1])
+                            obuf = io.BytesIO()
+                            im0.save(obuf, format="JPEG", quality=86)
+                            return obuf.getvalue(), "image/jpeg"
+                    except Exception:
+                        pass
+                ct = "image/png" if b0[:4] == b"\x89PNG" else "image/jpeg"
+                return b0, ct
+            else:
+                if z < min_l:
+                    return None
+                g_merc = gridmod.Grid(gridmod.MERC, z, 256)
+                w, s, e, n = g_merc.tile_bounds(x, y)
+                s, n = max(-85.05, s), min(85.05, n)
+                Lz = max(min_l, min(max_l, z))
+                g_geo = info_obj.grid(Lz)
+                c0, c1, r0, r1 = g_geo.bbox_to_tiles(w, s, e, n)
+                if (c1 - c0 + 1) * (r1 - r0 + 1) > 9:
+                    return None
+                d0 = _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy)
+                jobs_g = [(cc, rr) for rr in range(r0, r1 + 1) for cc in range(c0, c1 + 1)]
+                canvas = Image.new("RGB", ((c1 - c0 + 1) * 256, (r1 - r0 + 1) * 256), (242, 243, 245))
+                got = 0
+                for cc, rr in jobs_g:
+                    bdata = _fetch_one(d0, url_str, time_v, Lz, rr, cc, allow_blank=is_lbl)
+                    if bdata:
+                        got += 1
+                        with Image.open(io.BytesIO(bdata)) as tim:
+                            canvas.paste(tim.convert("RGB"), ((cc - c0) * 256, (rr - r0) * 256))
+                if not got:
+                    return None
+                if ov_url_str:
+                    try:
+                        ov_i = get_caps(ov_url_str, "", tk=tk_str or None, tk_param=tk_prm, proxy=proxy)
+                        if Lz in ov_i.levels:
+                            d1 = _get_proxy_dl(ov_url_str, ov_i, None, tk_str, tk_prm, proxy)
+                            for cc, rr in jobs_g:
+                                bdata = _fetch_one(d1, ov_url_str, None, Lz, rr, cc, allow_blank=True)
+                                if bdata:
+                                    with Image.open(io.BytesIO(bdata)) as tim:
+                                        if tim.mode in ("RGBA", "LA") or (tim.mode == "P" and "transparency" in tim.info):
+                                            rg = tim.convert("RGBA")
+                                            canvas.paste(rg, ((cc - c0) * 256, (rr - r0) * 256), mask=rg.split()[-1])
+                    except Exception:
+                        pass
+                gox = g_geo.ox + c0 * g_geo.span
+                goy = g_geo.oy - r0 * g_geo.span
+                px0 = (w - gox) / g_geo.span * 256.0
+                px1 = (e - gox) / g_geo.span * 256.0
+                py0 = (goy - n) / g_geo.span * 256.0
+                py1 = (goy - s) / g_geo.span * 256.0
+                tile = canvas.crop((px0, py0, px1, py1)).resize((256, 256), Image.BILINEAR)
+                obuf = io.BytesIO()
+                tile.save(obuf, format="JPEG", quality=86)
+                return obuf.getvalue(), "image/jpeg"
+
+        res_tile = None
+        has_primary = False
+        try:
+            if cu:
+                has_primary = True
+                xyz_c = {"min_l": 1, "max_l": 18, "fmt": "png", "title": "custom"} if ("{z}" in cu.lower() and "{x}" in cu.lower()) else None
+                i_obj = get_caps(cu, want_layer, tk=first_tk or None, proxy=proxy, xyz_cfg=xyz_c)
+                res_tile = _compose_merc_or_geo(cu, i_obj, tv, first_tk, "tk")
+            elif ds:
+                need_tk = bool(prov.get("tk_param"))
+                if (not need_tk) or first_tk:
+                    has_primary = True
+                    xyz_c = {"min_l": ds.get("min_level", 1), "max_l": ds.get("max_level", 18), "fmt": ds.get("fmt", "png"), "title": ds["label"]} if ds.get("xyz") else None
+                    i_obj = get_caps(ds["url"], want_layer, tk=first_tk or None, tk_param=prov.get("tk_param", "tk"), proxy=proxy, xyz_cfg=xyz_c)
+                    if z >= min(i_obj.level_list):
+                        ov_u = ds.get("overlay_url") if ov_on else None
+                        res_tile = _compose_merc_or_geo(ds["url"], i_obj, tv, first_tk, prov.get("tk_param", "tk"), ov_u)
+                    else:
+                        has_primary = False
+        except Exception:
+            res_tile = None
+
+        if res_tile is None and not has_primary and kind_q != "label":
+            tdt_tk = first_tk or resolve_tk(pick_provider("tdt_national") or {"id": "tdt_national"}, "")
+            tdt_first = dl._parse_tks(tdt_tk)[0] if tdt_tk else ""
+            try:
+                if tdt_first:
+                    lyr = "img_w" if kind_q == "image" else ("ter_w" if kind_q == "terrain" else "vec_w")
+                    ov_l = "cia_w" if kind_q == "image" else ("cta_w" if kind_q == "terrain" else "cva_w")
+                    u_fb = "https://t0.tianditu.gov.cn/%s/wmts" % lyr
+                    u_ov = "https://t0.tianditu.gov.cn/%s/wmts" % ov_l
+                    i_fb = get_caps(u_fb, "", tk=tdt_first, proxy=proxy)
+                    res_tile = _compose_merc_or_geo(u_fb, i_fb, None, tdt_first, "tk", u_ov if ov_on else None)
+                if res_tile is None:
+                    u_es = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+                    i_es = caps.make_xyz_info(u_es, 1, 18, "jpg", "Esri")
+                    res_tile = _compose_merc_or_geo(u_es, i_es, None, None, "")
+            except Exception:
+                res_tile = None
+
+        if res_tile is not None:
+            with _CAPS_LOCK:
+                if len(_PROXY_CACHE) > 1500:
+                    _PROXY_CACHE.clear()
+                _PROXY_CACHE[ckey] = res_tile
+            return self._send(200, res_tile[0], res_tile[1])
+        return self._send(404, b"", "text/plain")
+
     def _service(self, body):
         custom = (body.get("custom_url") or "").strip()
         if custom:
+            is_xyz = ("{z}" in custom.lower() and "{x}" in custom.lower())
             return ({"id": "custom", "name": "自定义服务", "tk_param": "tk", "center": [0, 0], "is_custom": True},
-                    {"url": custom, "label": "自定义 WMTS", "short": "custom"})
+                    {"url": custom, "label": "自定义 " + ("XYZ" if is_xyz else "WMTS"), "short": "custom", "xyz": is_xyz})
         p = pick_provider(body.get("provider"))
         if not p:
             raise RuntimeError("未知服务商")
@@ -766,15 +1129,17 @@ class Handler(BaseHTTPRequestHandler):
     def api_probe(self, body):
         p, ds = self._service(body)
         tk = resolve_tk(p, body.get("tk") or "")
+        proxy = (body.get("proxy") or "").strip() or None
         want_layer = (body.get("layer") or "").strip()
-        info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=p.get("tk_param", "tk"), refresh=bool(body.get("refresh")))
+        xyz_cfg = {"min_l": ds.get("min_level", 1), "max_l": ds.get("max_level", 18), "fmt": ds.get("fmt", "png"), "title": ds["label"]} if ds.get("xyz") else None
+        info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=p.get("tk_param", "tk"), refresh=bool(body.get("refresh")), proxy=proxy, xyz_cfg=xyz_cfg)
         center = body.get("center") or p.get("center") or [116.4, 39.9]
         times = info.time_values or []
-        if not tk and not p.get("is_custom"):
+        if not tk and p.get("tk_param") and not p.get("is_custom") and not ds.get("xyz"):
             lat = center[1]
             levels = [{"l": L, "state": "need_tk", "res": info.grid(L).res_deg(), "res_m": info.grid(L).res_m(lat), "msg": "请先填入许可密钥"} for L in info.level_list]
             return self.send_json({"ok": True, "service": p["name"], "dataset": ds["label"], "layer": info.layer, "layers": info.layers, "title": info.title, "crs": "经纬度" if info.crs_kind == "geo" else "墨卡托", "tile_size": info.tile_size, "levels": levels, "usable": [], "best": None, "times": times, "time_count": len(times), "note": "请填入许可密钥 (tk) 以探测可用层级", "center": center, "has_tk": False})
-        levels, usable = probe_levels(info, ds["url"], tk, p.get("tk_param", "tk"), times[0] if times else None, center)
+        levels, usable = probe_levels(info, ds["url"], tk, p.get("tk_param", "tk"), times[0] if times else None, center, proxy=proxy)
         denied = [x["l"] for x in levels if x["state"] == "denied"]
         note = ""
         if denied and usable:
@@ -802,18 +1167,33 @@ class Handler(BaseHTTPRequestHandler):
         p, ds = self._service(body)
         tk = resolve_tk(p, body.get("tk") or "")
         want_layer = (body.get("layer") or "").strip()
-        info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=p.get("tk_param", "tk"))
+        xyz_cfg = {"min_l": ds.get("min_level", 1), "max_l": ds.get("max_level", 18), "fmt": ds.get("fmt", "png"), "title": ds["label"]} if ds.get("xyz") else None
+        info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=p.get("tk_param", "tk"), xyz_cfg=xyz_cfg)
         L = int(body.get("level") or 0) or max(info.level_list)
         if L not in info.levels:
             L = max(info.level_list)
         w, s, e, n = _validate_bbox(body["bbox"])
         g = info.grid(L)
         c0, c1, r0, r1 = g.bbox_to_tiles(w, s, e, n)
+        picked_tiles = body.get("picked_tiles") or []
         polygons = body.get("polygons") or []
-        if body.get("clip") and polygons:
+        if picked_tiles:
+            tiles = len(_tiles_from_picked(g, info, L, picked_tiles))
+        elif body.get("clip") and polygons:
             tiles = len(regions.filter_tiles(g, c0, c1, r0, r1, polygons))
         else:
             tiles = (c1 - c0 + 1) * (r1 - r0 + 1)
+        if body.get("format") == "mbtiles":
+            min_l = max(min(info.level_list), min(L, int(body.get("min_level") or L)))
+            for Lz in range(min_l, L):
+                gz = info.grid(Lz)
+                zc0, zc1, zr0, zr1 = gz.bbox_to_tiles(w, s, e, n)
+                if picked_tiles:
+                    tiles += len(_tiles_from_picked(gz, info, Lz, picked_tiles))
+                elif body.get("clip") and polygons:
+                    tiles += len(regions.filter_tiles(gz, zc0, zc1, zr0, zr1, polygons))
+                else:
+                    tiles += (zc1 - zc0 + 1) * (zr1 - zr0 + 1)
         ts = info.tile_size
         px_w, px_h = (c1 - c0 + 1) * ts, (r1 - r0 + 1) * ts
         self.send_json({"level": L, "tiles": tiles, "w": px_w, "h": px_h, "cols": [c0, c1], "rows": [r0, r1], "res_deg": g.res_deg(), "res_m": g.res_m((s + n) / 2.0), "mb": tiles * 0.03, "large_stream": px_w > mos.JPEG_LIMIT or px_h > mos.JPEG_LIMIT or px_w * px_h > STREAM_PIXELS})
@@ -865,6 +1245,26 @@ class Handler(BaseHTTPRequestHandler):
             conf["tk"].pop(pid, None)
             conf["tk"].pop(key, None)
         save_conf(conf)
+        self.send_json({"ok": True})
+
+    def api_bye(self, body):
+        global _BYE_TIMER
+        with _BYE_LOCK:
+            if _BYE_TIMER is not None:
+                _BYE_TIMER.cancel()
+            _BYE_TIMER = threading.Timer(2.5, lambda: os._exit(0))
+            _BYE_TIMER.daemon = True
+            _BYE_TIMER.start()
+        self.send_json({"ok": True})
+
+    def api_bye(self, body):
+        global _BYE_TIMER
+        with _BYE_LOCK:
+            if _BYE_TIMER is not None:
+                _BYE_TIMER.cancel()
+            _BYE_TIMER = threading.Timer(2.5, lambda: os._exit(0))
+            _BYE_TIMER.daemon = True
+            _BYE_TIMER.start()
         self.send_json({"ok": True})
 
     def api_quit(self, body):

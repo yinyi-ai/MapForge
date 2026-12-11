@@ -54,6 +54,8 @@ class ServiceInfo:
         self.levels = {}            # {L: {"id":..,"mw":..,"mh":..,"tw":..,"th":..,"sd":..}}
         self.layers = []
         self.tile_size = 256
+        self.is_xyz = False
+        self.xyz_url = ""
         self.source = ""            # 原始 XML（调试用）
 
     @property
@@ -90,7 +92,22 @@ def _cache_path(url, layer):
     return os.path.join(CACHE_DIR, h + ".json")
 
 
-def fetch_capabilities(url, layer="", tk=None, tk_param="tk", timeout=30, use_cache=True, refresh=False):
+def make_xyz_info(url, min_l=1, max_l=18, fmt="png", title="XYZ 切片"):
+    info = ServiceInfo()
+    info.is_xyz = True
+    info.xyz_url = url
+    info.layer = title
+    info.title = title
+    info.formats = ["image/" + (fmt or "png")]
+    info.styles = ["default"]
+    info.tilematrixset = "EPSG:3857"
+    info.supported_crs = "EPSG:3857"
+    info.crs_kind = gridmod.MERC
+    info.tile_size = 256
+    info.levels = {L: {"id": str(L), "mw": 2 ** L, "mh": 2 ** L, "tw": 256, "th": 256, "sd": 0.0} for L in range(int(min_l), int(max_l) + 1)}
+    return info
+
+def fetch_capabilities(url, layer="", tk=None, tk_param="tk", timeout=30, use_cache=True, refresh=False, proxy=None):
     """获取并解析能力文档。返回 ServiceInfo。"""
     cp = _cache_path(url, layer)
     if use_cache and not refresh and os.path.exists(cp):
@@ -106,7 +123,8 @@ def fetch_capabilities(url, layer="", tk=None, tk_param="tk", timeout=30, use_ca
     params = {"SERVICE": "WMTS", "VERSION": "1.0.0", "REQUEST": "GetCapabilities"}
     if tk:
         params[tk_param] = tk
-    r = requests.get(url, params=params, timeout=timeout)
+    px = {"http": proxy, "https": proxy} if proxy else None
+    r = requests.get(url, params=params, timeout=timeout, proxies=px)
     r.raise_for_status()
     xml = r.text
     info = parse_capabilities(xml, layer)

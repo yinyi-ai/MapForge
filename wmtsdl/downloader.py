@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""并发瓦片下载：多域名分流、快速断点续传、自适应重试、取消。"""
+"""并发瓦片下载：WMTS/XYZ 双协议、多域名分流、多 tk 轮换、429 全局限流、HTTP 代理、快速续传。"""
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,48 +10,66 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from requests.adapters import HTTPAdapter
 
-UA = "wmtsdl/1.0 (WMTS tile downloader)"
+UA = "MapForge/1.2 (OGC WMTS/XYZ Client)"
 
 
 def _expand_hosts(url):
     if "://t0.tianditu.gov.cn/" in url:
         return [url.replace("://t0.tianditu.gov.cn/", "://t%d.tianditu.gov.cn/" % i, 1) for i in range(8)]
+    if "://server.arcgisonline.com/" in url:
+        return [url, url.replace("://server.arcgisonline.com/", "://services.arcgisonline.com/", 1)]
+    if "{s}" in url:
+        return [url.replace("{s}", ch) for ch in ("a", "b", "c")]
     return [url]
+
+
+def _parse_tks(tk):
+    if not tk:
+        return []
+    return [k.strip() for k in re.split(r"[,;\s]+", str(tk)) if k.strip()]
 
 
 class Downloader:
     def __init__(self, url, layer, style, fmt, tilematrixset,
                  tk=None, tk_param="tk", time_value=None,
-                 matrix_ids=None,
-                 workers=16, delay=0.0, retries=4, timeout=25):
+                 matrix_ids=None, proxy=None,
+                 workers=16, delay=0.0, retries=4, timeout=25, log=None):
         self.url = url
         self._urls = _expand_hosts(url)
+        self.is_xyz = ("{z}" in url.lower() and "{x}" in url.lower())
         self.layer = layer
         self.style = style
         self.fmt = fmt
         self.tms = tilematrixset
-        self.tk = tk
+        self.tks = _parse_tks(tk)
+        self._tk_idx = 0
         self.tk_param = tk_param
         self.time_value = time_value
         self.matrix_ids = matrix_ids or {}
+        self.proxy = (proxy or "").strip() or None
         self.workers = max(1, int(workers))
         self.delay = max(0.0, float(delay))
         self.retries = retries
         self.timeout = timeout
+        self.log = log
         self._local = threading.local()
+        self._lock = threading.Lock()
+        self._throttle_until = 0.0
 
     def _session(self):
         s = getattr(self._local, "sess", None)
         if s is None:
             s = requests.Session()
-            ad = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            ad = HTTPAdapter(pool_connections=32, pool_maxsize=32)
             s.mount("https://", ad)
             s.mount("http://", ad)
             s.headers.update({"User-Agent": UA})
+            if self.proxy:
+                s.proxies = {"http": self.proxy, "https": self.proxy}
             self._local.sess = s
         return s
 
-    def params(self, L, row, col):
+    def params(self, L, row, col, tk=None):
         p = {
             "SERVICE": "WMTS",
             "VERSION": "1.0.0",
@@ -65,28 +84,45 @@ class Downloader:
         }
         if self.time_value:
             p["TIME"] = self.time_value
-        if self.tk:
-            p[self.tk_param] = self.tk
+        if tk:
+            p[self.tk_param] = tk
         return p
 
-    def url_of(self, L, row, col):
-        return requests.Request("GET", self.url, params=self.params(L, row, col)).prepare().url
+    def _xyz_url(self, tpl, L, row, col, tk=None):
+        u = re.sub(r"\{z\}", str(L), tpl, flags=re.I)
+        u = re.sub(r"\{x\}", str(col), u, flags=re.I)
+        u = re.sub(r"\{-y\}", str((1 << L) - 1 - row), u, flags=re.I)
+        u = re.sub(r"\{y\}", str(row), u, flags=re.I)
+        if tk and "{tk}" in u:
+            u = u.replace("{tk}", tk)
+        return u
 
     def fetch(self, L, row, col):
         last = ""
         n_hosts = len(self._urls)
         base_idx = (col + row) % n_hosts
-        prms = self.params(L, row, col)
         sess = self._session()
-        for attempt in range(self.retries):
-            target_url = self._urls[(base_idx + attempt) % n_hosts]
+        max_tries = self.retries + max(0, len(self.tks) - 1) + 1
+        for attempt in range(max_tries):
+            wait = self._throttle_until - time.monotonic()
+            if wait > 0:
+                time.sleep(min(wait, 15.0))
+            tk_idx = self._tk_idx
+            cur_tk = self.tks[tk_idx] if self.tks and tk_idx < len(self.tks) else None
+            tpl = self._urls[(base_idx + attempt) % n_hosts]
             try:
+                if self.is_xyz:
+                    target_url = self._xyz_url(tpl, L, row, col, cur_tk)
+                    prms = {self.tk_param: cur_tk} if (cur_tk and self.tk_param and "{tk}" not in tpl) else None
+                else:
+                    target_url = tpl
+                    prms = self.params(L, row, col, cur_tk)
                 r = sess.get(target_url, params=prms, timeout=self.timeout)
                 ct = (r.headers.get("Content-Type") or "").lower()
-                if r.status_code == 200 and "image" in ct:
-                    if "png" in ct:
+                if r.status_code == 200 and ("image" in ct or self.is_xyz and len(r.content) > 64 and not r.content[:20].lstrip().startswith((b"<", b"{"))):
+                    if "png" in ct or r.content[:4] == b"\x89PNG":
                         ext = "png"
-                    elif "jpe" in ct or "jpg" in ct:
+                    elif "jpe" in ct or "jpg" in ct or r.content[:2] == b"\xff\xd8":
                         ext = "jpg"
                     else:
                         ext = "img"
@@ -94,6 +130,15 @@ class Downloader:
                 if r.status_code == 200:
                     return False, None, None, "服务端返回非图片(%s): %s" % (ct, r.text[:160])
                 if r.status_code in (401, 403):
+                    switched = False
+                    with self._lock:
+                        if self.tks and tk_idx == self._tk_idx and self._tk_idx + 1 < len(self.tks):
+                            self._tk_idx += 1
+                            switched = True
+                            if self.log:
+                                self.log("[下载] 密钥受限(%d)，自动切换至第 %d/%d 把备用密钥" % (r.status_code, self._tk_idx + 1, len(self.tks)))
+                    if switched:
+                        continue
                     hint = ""
                     try:
                         j = r.json()
@@ -103,10 +148,21 @@ class Downloader:
                     return False, None, None, "HTTP %d 无权限：%s" % (r.status_code, hint)
                 if r.status_code == 404:
                     return False, None, None, "HTTP 404 该格无影像（超出范围或本期无数据）"
+                if r.status_code in (429, 503):
+                    try:
+                        ra = float(r.headers.get("Retry-After") or 2.0)
+                    except ValueError:
+                        ra = 2.0
+                    ra = max(1.0, min(ra, 15.0))
+                    with self._lock:
+                        self._throttle_until = max(self._throttle_until, time.monotonic() + ra)
+                    last = "HTTP %d 限流，退避 %.1fs" % (r.status_code, ra)
+                    time.sleep(min(ra, 3.0))
+                    continue
                 last = "HTTP %d %s" % (r.status_code, ct)
             except requests.RequestException as e:
                 last = "网络异常：%s" % e
-            time.sleep((2 ** attempt) * 0.3 + random.random() * 0.25)
+            time.sleep((2 ** min(attempt, 4)) * 0.3 + random.random() * 0.25)
         return False, None, None, last
 
     def _scan_existing(self, out_dir, level):
@@ -142,7 +198,6 @@ class Downloader:
         total = len(jobs)
         done = skip = fail = 0
         failed = []
-        lock = threading.Lock()
         made_dirs = set()
 
         if resume and total > 500:
@@ -178,7 +233,7 @@ class Downloader:
                 try:
                     if d not in made_dirs:
                         os.makedirs(d, exist_ok=True)
-                        with lock:
+                        with self._lock:
                             made_dirs.add(d)
                     with open(os.path.join(d, "%d.%s" % (row, ext)), "wb") as f:
                         f.write(data)
@@ -197,7 +252,7 @@ class Downloader:
                     break
                 st, job, msg = fut.result()
                 n += 1
-                with lock:
+                with self._lock:
                     if st == "ok":
                         done += 1
                     elif st == "skip":
