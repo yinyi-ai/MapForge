@@ -6,6 +6,8 @@
     python run_web.py --no-browser     # 只起服务
 """
 import os
+# Tiny dense layers run faster without a thread pool per tile.
+os.environ.setdefault("OPENBLAS_NUM_THREADS","1")
 import sys
 
 # --windowed 打包后没有标准输出，避免任何 print 掉进 None

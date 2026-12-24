@@ -1,4 +1,4 @@
-# WMTS 瓦片下载器
+# MapForge 3.1 · 多源影像工作台
 
 一个通用的 WMTS 瓦片下载与拼接小工具，带图形界面。支持按经纬度范围或矢量文件（`.geojson` / `.shp` / `.dxf`）下载，自动拼接成带地理参考的图片，可直接拖进 QGIS / ArcGIS。
 
@@ -13,6 +13,15 @@
 每行左为原图、右为处理结果。上半为海域，下半为陆地城区。
 
 ---
+
+## 双期建筑变化检测
+
+在本地浏览器中固定 A 期影像，切换到 B 期，选择「AI 实例分割」。红色表示疑似新增，蓝色表示疑似消亡。检测使用本机 CPU，也可切换到 2.9 规则对照。
+
+- 3.1 对两期的阴影、屋面边界和相邻建筑进行复核，减少施工地面变亮、路边窄条和孤立亮斑造成的误报。细长厂房和孤立小屋仍有漏检风险。
+- 打开「手动标注」，依次点击顶点，右键完成多边形。可叠加自动图斑、逐栋修正并导出 GeoJSON。
+- 仓库包含推理权重 `wmtsdl/roofs_v1.npz`。地图密钥、福州演示影像及个人标注留在本机。首次从源码运行时先固定两期地图，再打开标注。样本默认保存到源码目录上一级的「建筑训练样本」。
+- 在仓库根目录运行 `python -m unittest discover` 可使用离线测试数据检查识别、标注和导出。接口测试需允许本机回环连接。
 
 ## 功能
 
@@ -30,7 +39,7 @@
 
 ## 运行
 
-需要 Python 3.9+：
+建议使用 Python 3.12。安装依赖后运行本地工作台。
 
 ```bash
 pip install -r requirements.txt
@@ -82,7 +91,7 @@ python run.pyw        # 或双击 启动.bat
 
 ## 图形工作台（推荐）
 
-双击 `MapForge.exe`，或在源码目录：
+Windows 便携版可双击 `MapForge.exe`。从源码启动请在仓库根目录运行以下命令。
 
 ```bash
 python run_web.py
@@ -96,10 +105,10 @@ python run_web.py
 - 关闭页面不影响任务，重新打开会接上当前进度
 - 右上角「退出」结束后台进程
 
-打 Windows 单文件 exe：
+重建 Windows 便携版启动器时，将源码目录命名为 `source`，同级放置包含依赖的 `runtime` 目录，并确认 `runtime/pythonw.exe` 可用。
 
 ```bash
-python build_exe.py        # → dist/MapForge.exe
+python build_exe.py        # → ../MapForge.exe
 ```
 
 > 界面是本地网页，只监听 `127.0.0.1`，接口带随机令牌，不对外暴露。
@@ -459,7 +468,7 @@ wmtsdl/
   web/index.html    工作台界面（单文件，内嵌样式与脚本）
   gui.py            Tk 图形界面
 run_web.py          工作台启动入口（也用于打包）
-build_exe.py        PyInstaller 打包脚本
+build_exe.py        Windows 便携版启动器编译脚本
 providers.json      服务清单（不含密钥）
 ```
 

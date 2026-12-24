@@ -11,7 +11,10 @@ import re
 import time
 import xml.etree.ElementTree as ET
 
-import requests
+try:
+    import requests
+except ImportError:
+    from pip._vendor import requests
 
 from . import grid as gridmod
 

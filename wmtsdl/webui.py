@@ -9,6 +9,8 @@
 """
 import argparse
 import base64
+import errno
+import socket
 import io
 import json
 import os
@@ -22,14 +24,14 @@ import traceback
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, quote
 
 from . import balance as bal
 from . import capabilities as caps
 from . import downloader as dl
 from . import geotiff
 from . import grid as gridmod
-from . import mbtiles
+from . import mbtiles, production
 from . import mosaic as mos
 from . import regions
 from . import watermark_auto as wma
@@ -75,7 +77,7 @@ def _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy):
             _PROXY_DL_CACHE[key] = d_obj
     return d_obj
 _CAPS_LOCK = threading.Lock()
-STREAM_PIXELS = 500_000_000
+STREAM_PIXELS = 100_000_000
 
 
 class _Quiet:
@@ -140,12 +142,14 @@ def _tk_key(provider):
 def resolve_tk(provider, given=""):
     if given:
         return given
+    if isinstance(provider,dict) and (provider["id"]=="custom" or not provider.get("tk_param","tk")):
+        return ""
     env = os.environ.get("WMTSDL_TK")
     if env:
         return env
     tks = load_conf().get("tk") or {}
     if isinstance(provider, dict):
-        return tks.get(provider["id"]) or tks.get(_tk_key(provider)) or ""
+        return tks.get(provider["id"]) or tks.get(_tk_key(provider)) or (tks.get("fjmap_2026") if _tk_key(provider)=="fjmap" else "") or ""
     return tks.get(provider) or ""
 
 def get_caps(url, layer="", tk=None, tk_param="tk", refresh=False, proxy=None, xyz_cfg=None):
@@ -184,7 +188,7 @@ class Task:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.cancel = threading.Event()
+        self.cancel = production.Control()
         self.reset()
 
     def reset(self):
@@ -225,7 +229,7 @@ class Task:
                 "total": self.total,
                 "done": self.done,
                 "error": self.error,
-                "cancelled": self.cancelled,
+                "cancelled": self.cancelled, "paused": not self.cancel.gate.is_set(),
                 "out": self.out,
                 "files": list(self.files),
                 "preview": bool(self.preview_file and os.path.exists(self.preview_file)),
@@ -301,10 +305,10 @@ def _tile_has_content(data):
                 if hi == 0:
                     return False
             ext = im.convert("RGB").getextrema()
-            if all(lo == hi and lo in (0, 255) for lo, hi in ext):
+            if all(lo==hi==255 for lo,hi in ext) or all(lo==hi==0 for lo,hi in ext):
                 return False
     except Exception:
-        pass
+        return False
     return True
 
 def probe_times(info, url, tk, tk_param, bbox, level=None, workers=16, timeout=8):
@@ -317,7 +321,7 @@ def probe_times(info, url, tk, tk_param, bbox, level=None, workers=16, timeout=8
         L = max(info.level_list)
     g = info.grid(L)
     c0, c1, r0, r1 = g.bbox_to_tiles(w, s, e, n)
-    key = (url.rstrip("?"), info.layer or "", L, c0, c1, r0, r1, bool(tk))
+    key = (url.rstrip("?"), info.layer or "", L, c0, c1, r0, r1, production.fingerprint(tk))
     with _CAPS_LOCK:
         hit = _TIME_CACHE.get(key)
     if hit is not None:
@@ -388,9 +392,13 @@ def _tiles_from_picked(g, info, level, picked_tiles):
                     jobs_set.add((c, r))
     return sorted(jobs_set, key=lambda cr: (cr[1], cr[0]))
 
+def safe_error(e):
+    if isinstance(e,dl.requests.RequestException):
+        return "服务请求失败，请检查网络、代理与授权 ("+type(e).__name__+")"
+    return str(e)
+
 def run_job(cfg):
     try:
-        TASK.reset()
         TASK.set(t0=time.time(), stage="prepare")
         TASK.log("准备开始")
 
@@ -457,7 +465,7 @@ def run_job(cfg):
             allow_tiles = set(jobs)
             TASK.log("按行政/矢量边界裁剪：仅需 %d 张瓦片" % len(jobs))
         else:
-            jobs = [(c, r) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
+            jobs = production.Rect(c0,c1,r0,r1)
             allow_tiles = None
         px_w = (c1 - c0 + 1) * info.tile_size
         px_h = (r1 - r0 + 1) * info.tile_size
@@ -465,229 +473,162 @@ def run_job(cfg):
         TASK.set(meta=dict(TASK.meta, **{
             "level": level, "tiles": len(jobs), "w": px_w, "h": px_h,
             "res_m": g.res_m((s + n) / 2.0), "bbox": [w, s, e, n],
-            "times": info.time_values[:1],
+            "times": [tv] if tv else [],
         }))
 
-        # --- 输出目录
-        name = (cfg.get("name") or "").strip() or ("成果_" + time.strftime("%Y%m%d_%H%M"))
-        name = "".join(ch for ch in name if ch not in '\\/:*?"<>|').strip() or "成果"
-        root = cfg.get("out") or os.path.join(os.path.expanduser("~"), "Desktop",
-                                              "天地图成果")
-        dst_dir = os.path.join(root, name)
-        work = os.path.join(dst_dir, "_work")
-        os.makedirs(work, exist_ok=True)
-        TASK.log("输出 %s" % dst_dir)
-
-        # --- 下载
-        TASK.set(stage="download", total=len(jobs), cur=0)
-        d = dl.Downloader(ds["url"], info.layer or "",
-                          (info.styles[0] if info.styles else "default"),
-                          caps.pick_format(info), info.tilematrixset,
-                          tk=tk or None, tk_param=tk_param,
-                          time_value=tv or None, matrix_ids=info.matrix_id_map(), proxy=proxy,
-                          workers=int(cfg.get("workers") or 16),
-                          delay=float(cfg["delay"]) if cfg.get("delay") is not None else 0.0,
-                          retries=int(cfg.get("retries") or 4), timeout=30, log=TASK.log)
-        last = [0.0]
-
-        def progress(cur, total, ok, skip, fail):
-            TASK.set(cur=cur, total=total)
-            now = time.time()
-            if now - last[0] > 2.0 or cur == total:
-                last[0] = now
-                TASK.log("下载 %d/%d  成功 %d  跳过 %d  失败 %d" % (cur, total, ok, skip, fail))
-
-        ok, skip, fail, failed = d.run(jobs, os.path.join(work, "t"), level,
-                                       progress=progress, cancel=TASK.cancel)
-        if TASK.cancel.is_set():
-            TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-            TASK.log("已取消")
-            return
-        TASK.log("下载完成：成功 %d，跳过 %d，失败 %d" % (ok, skip, fail))
-        if failed:
-            TASK.log("重试 %d 张…" % len(failed))
-            d.run([j for j, _ in failed], os.path.join(work, "t"), level, cancel=TASK.cancel)
-            if TASK.cancel.is_set():
-                TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                return
-
-        overlay_dir = None
-        ov_url = ds.get("overlay_url") or ""
-        if cfg.get("overlay") and ov_url:
-            try:
-                ov_info = get_caps(ov_url, "", tk=tk or None, tk_param=tk_param)
-                if level in ov_info.levels:
-                    TASK.log("下载叠加中文注记 (%s)…" % (ov_info.layer or "label"))
-                    TASK.set(stage="download", cur=0, total=len(jobs))
-                    d_ov = dl.Downloader(ov_url, ov_info.layer or "",
-                                         (ov_info.styles[0] if ov_info.styles else "default"),
-                                         caps.pick_format(ov_info), ov_info.tilematrixset,
-                                         tk=tk or None, tk_param=tk_param,
-                                         matrix_ids=ov_info.matrix_id_map(),
-                                         workers=int(cfg.get("workers") or 16),
-                                         delay=float(cfg["delay"]) if cfg.get("delay") is not None else 0.0,
-                                         retries=int(cfg.get("retries") or 4), timeout=30)
-                    ov_dir = os.path.join(work, "t_ov")
-                    d_ov.run(jobs, ov_dir, level, progress=progress, cancel=TASK.cancel)
-                    if TASK.cancel.is_set():
-                        TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                        return
-                    overlay_dir = ov_dir
-                else:
-                    TASK.log("注记图层最高支持 L%d，已跳过注记叠加" % max(ov_info.level_list))
-            except Exception as e:
-                TASK.log("注记叠加跳过：%s" % e)
-
+        from pathlib import Path
+        from PIL import Image
+        from . import production as prod
+        if tv and info.time_values and tv not in info.time_values:
+            raise ValueError("所选时相不在此数据源中，请重新选择")
         fmt = cfg.get("format") or "tiff"
-        if fmt == "mbtiles":
-            min_l = max(min(info.level_list), min(level, int(cfg.get("min_level") or level)))
-            TASK.log("打包 MBTiles：L%d ~ L%d" % (min_l, level))
-            lvl_ranges = []
-            for Lz in range(min_l, level + 1):
-                gz = info.grid(Lz)
-                zc0, zc1, zr0, zr1 = gz.bbox_to_tiles(w, s, e, n)
-                if picked_tiles:
-                    zjobs = _tiles_from_picked(gz, info, Lz, picked_tiles)
-                elif do_clip:
-                    zjobs = regions.filter_tiles(gz, zc0, zc1, zr0, zr1, polygons)
-                else:
-                    zjobs = [(c, r) for r in range(zr0, zr1 + 1) for c in range(zc0, zc1 + 1)]
-                if Lz < level:
-                    TASK.set(stage="download", cur=0, total=len(zjobs))
-                    TASK.log("下载 L%d（%d 张）…" % (Lz, len(zjobs)))
-                    d.run(zjobs, os.path.join(work, "t"), Lz, progress=progress, cancel=TASK.cancel)
-                    if TASK.cancel.is_set():
-                        TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                        return
-                    if overlay_dir and ov_url:
-                        ov_i = get_caps(ov_url, "", tk=tk or None, tk_param=tk_param, proxy=proxy)
-                        if Lz in ov_i.levels:
-                            d_ov.run(zjobs, overlay_dir, Lz, cancel=TASK.cancel)
-                lvl_ranges.append((Lz, gz, zc0, zc1, zr0, zr1, zjobs))
-            TASK.set(stage="export", cur=0, total=sum(len(x[-1]) for x in lvl_ranges))
-            TASK.log("写入 MBTiles 离线包…")
-            mb_path = os.path.join(dst_dir, name + ".mbtiles")
-            mbtiles.build_mbtiles(os.path.join(work, "t"), info, lvl_ranges, mb_path, name=name, bbox=[w, s, e, n], overlay_dir=overlay_dir, progress=lambda c, t: TASK.set(cur=c, total=t), cancel=TASK.cancel)
+        target = str(cfg.get('target') or '').strip()
+        if target and fmt != 'tiff':
+            raise ValueError("重投影请选择 GeoTIFF")
+        if target:
+            prod.projection(target)
+            if not prod.gdal_dir():raise ValueError("未检测到 GDAL")
+        if fmt not in ("jpg","tiff","both","mbtiles"):
+            raise ValueError("无效的输出格式")
+        # Reusing a named job is intentional only for identical source grids.
+        name = prod.safe_name(cfg.get('name'))
+        base = Path(cfg.get("out") or Path.home()/"Desktop"/"天地图成果") / name
+        sig = prod.fingerprint([ds["url"], info.layer, info.tilematrixset, info.styles,
+                                info.supported_crs, info.tile_size, tv, ds.get("overlay_url")])
+        work = base / "_work" / sig
+        work.mkdir(parents=True, exist_ok=True)
+        if cfg.get('live') and shutil.disk_usage(work).free<px_w*px_h*3+5_000_000_000:
+            raise ValueError('输出盘空间不足，请更换目录')
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(2)
+        result = base / stamp
+        result.mkdir()
+        TASK.set(out=str(result))
+        TASK.log("输出 " + str(result))
+        qa = prod.Quality(result, TASK, provider["name"], ds["label"], info, tv, cfg, sig)
+        min_l = max(min(info.level_list), min(level,int(cfg.get("min_level") or level))) if fmt=="mbtiles" else level
+        overlay_dir = None
+        ov_url = ds.get('overlay_url') if cfg.get('overlay') else None
+        ov_info = None
+        if ov_url:
+            ov_info = get_caps(ov_url,"",tk=tk or None,tk_param=tk_param,proxy=proxy)
+            overlay_dir = work / "t_ov"
+        ranges = []
+        total_jobs = 0
+        for z in [level]+[z for z in info.level_list if min_l<=z<level]:
+            gz = info.grid(z)
+            a,b,c,h = gz.bbox_to_tiles(w,s,e,n)
+            if z == level:
+                selected = jobs
+            elif picked_tiles:
+                selected = _tiles_from_picked(gz,info,z,picked_tiles)
+            elif do_clip:
+                selected = regions.filter_tiles(gz,a,b,c,h,polygons)
+            else:
+                selected = prod.Rect(a,b,c,h)
+            ranges.append((z,gz,a,b,c,h,selected))
+            total_jobs += len(selected)
+        if not total_jobs:
+            raise ValueError("范围内无有效瓦片")
+        qa.plan(total_jobs)
+        TASK.set(stage="download",total=total_jobs,cur=0)
+        for z,gz,a,b,c,h,selected in ranges:
+            for ov in ([False,True] if ov_info else [False]):
+                src = ov_info if ov else info
+                if z not in src.levels:
+                    raise ValueError("注记图层不支持当前层级，请关闭注记")
+                d = dl.Downloader(ov_url if ov else ds["url"],src.layer or "",
+                    (src.styles or ["default"])[0],caps.pick_format(src),src.tilematrixset,
+                    tk=tk or None,tk_param=tk_param,time_value=None if ov else tv,
+                    matrix_ids=src.matrix_id_map(),proxy=proxy,workers=int(cfg.get('workers') or 12),
+                    delay=float(cfg.get('delay') or 0),retries=max(0,min(10,int(cfg.get('retries',3)))),
+                    timeout=25,log=TASK.log)
+                d.tile_size=gz.ts
+                d.repair_blank=bool(cfg.get('repair_blank')) and not ov
+                qa.download(d,selected,overlay_dir if ov else work/"t",gz,ov)
+        qa.save()
+        if qa.valid == 0:
+            raise ValueError("没有可用影像，已停止导出。请检查范围、时相或授权并查看质检报告。")
+        if qa.problems:
+            TASK.log("存在缺失或疑似空白，成果标为待复核")
+        TASK.set(stage="mosaic",cur=0,total=len(jobs))
+        files = []
+        prev = work / "preview.jpg"
+        if fmt=="mbtiles":
+            TASK.set(stage="export",cur=0,total=total_jobs)
+            mb = result/(name+".mbtiles")
+            res=mbtiles.build_mbtiles(work/"t",info,ranges,str(mb)+".part",name=name,
+                bbox=[w,s,e,n],overlay_dir=overlay_dir,progress=lambda i,t:TASK.set(cur=i,total=t),cancel=TASK.cancel)
             if TASK.cancel.is_set():
-                TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                return
-            files = [mb_path]
-            sizes = {mb_path: _fmt_size(os.path.getsize(mb_path))} if os.path.exists(mb_path) else {}
-            meta = dict(TASK.meta)
-            meta["sizes"] = sizes
-            TASK.set(files=files, preview_file="", out=dst_dir, meta=meta, done=True, t1=time.time())
-            TASK.log("MBTiles 导出完成，用时 %.0f 秒" % ((TASK.t1 or time.time()) - TASK.t0))
-            return
-        stream_mode = (px_w > mos.JPEG_LIMIT or px_h > mos.JPEG_LIMIT or px_w * px_h > STREAM_PIXELS)
-        if stream_mode:
-            TASK.set(stage="mosaic", cur=0, total=len(jobs))
-            TASK.log("超大幅面（%dx%d），启用低内存流式 BigTIFF 处理（支持匀色与去水印）…" % (px_w, px_h))
-            tif = os.path.join(dst_dir, name + ".tif")
-            vrt = os.path.join(dst_dir, name + ".vrt") if fmt in ("jpg", "both") else None
-            prev = os.path.join(work, "preview.jpg")
-            r = mos.mosaic_stream(
-                os.path.join(work, "t"), info, g, c0, c1, r0, r1, tif,
-                dst_vrt=vrt, preview_jpg=prev,
-                do_balance=bool(cfg.get("balance")),
-                do_watermark=bool(cfg.get("watermark")),
-                overlay_dir=overlay_dir,
-                clip_polygons=(polygons if do_clip else None),
-                allow_tiles=allow_tiles,
-                progress=lambda cur, tot: TASK.set(cur=cur, total=tot),
-                stage_cb=lambda st, cur, tot: TASK.set(stage=st, cur=cur, total=tot),
-                cancel=TASK.cancel, log=TASK.log,
-            )
-            if TASK.cancel.is_set() or r.get("kind") == "cancelled":
-                TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                TASK.log("已取消")
-                return
-            TASK.log("流式处理完成 %dx%d（缺 %d 张）" % (px_w, px_h, r.get("missing", 0)))
-            if fmt == "jpg" and (px_w > mos.JPEG_LIMIT or px_h > mos.JPEG_LIMIT):
-                TASK.log("成图超过单张 JPEG 物理上限 65535 px，已自动导出 BigTIFF (.tif) 与 VRT")
-            files = [tif] + ([vrt] if vrt else [])
-            sizes = {fp: _fmt_size(os.path.getsize(fp)) for fp in files if os.path.exists(fp)}
-            meta = dict(TASK.meta)
-            meta["sizes"] = sizes
-            TASK.set(stage="export", files=files, preview_file=prev, out=dst_dir, meta=meta, done=True, t1=time.time())
+                raise InterruptedError
+            os.replace(str(mb)+".part",mb)
+            files.append(mb)
+            prev=None
         else:
-            TASK.set(stage="mosaic", cur=0, total=0)
-            TASK.log("拼接中…")
-            merged = os.path.join(work, "merged.jpg")
-            r = mos.mosaic(os.path.join(work, "t"), info, g, c0, c1, r0, r1, merged,
-                           quality=int(cfg.get("quality") or 92), allow_tiles=allow_tiles)
-            TASK.log("拼接完成 %dx%d（缺 %d 张）" % (r["size"][0], r["size"][1], r.get("missing", 0)))
-            cur_jpg = merged
-
-            if cfg.get("balance"):
-                TASK.set(stage="balance", cur=0, total=0)
-                TASK.log("匀光匀色…")
-                b = os.path.join(work, "balanced.jpg")
-                bal.balance_image(cur_jpg, b, block=512, strength=0.8, log=TASK.log, cancel=TASK.cancel)
-                if TASK.cancel.is_set():
-                    TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                    return
-                cur_jpg = b
-                TASK.log("匀色完成")
-
-            if cfg.get("watermark"):
-                TASK.set(stage="watermark", cur=0, total=0)
-                TASK.log("检测并去除水印（请耐心等待）…")
-                wm = os.path.join(work, "clean.jpg")
-                try:
-                    res = wma.remove(cur_jpg, wm, log=TASK.log, progress=lambda cur, tot: TASK.set(cur=cur, total=tot), cancel=TASK.cancel)
-                    if TASK.cancel.is_set() or res.get("cancelled"):
-                        TASK.set(stage="cancelled", cancelled=True, done=True, t1=time.time())
-                        return
-                    cur_jpg = wm
-                    TASK.log("去水印完成：%d 处" % res.get("done", 0))
-                except Exception as e:
-                    TASK.log("去水印跳过：%s" % e)
-
-            if overlay_dir:
-                TASK.log("叠加中文注记…")
-                ov_out = os.path.join(work, "overlaid.jpg")
-                mos.apply_overlay(cur_jpg, overlay_dir, g, c0, c1, r0, r1, ov_out,
-                                  quality=int(cfg.get("quality") or 92), allow_tiles=allow_tiles)
-                cur_jpg = ov_out
-            if do_clip:
-                TASK.log("按行政/矢量边界裁剪…")
-                cl_out = os.path.join(work, "clipped.jpg")
-                mos.clip_image(cur_jpg, g, c0, c1, r0, r1, polygons, cl_out,
-                               quality=int(cfg.get("quality") or 92))
-                cur_jpg = cl_out
-            TASK.set(stage="export", cur=0, total=0)
-            TASK.log("导出成果…")
-            x0, y0, _, _ = mos._georef(g, c0, r0, 0, 0)
-            res_unit = g.span / info.tile_size
-            wkt = mos._wkt_for(info)
-            files = []
-            if fmt in ("tiff", "both"):
-                tif = os.path.join(dst_dir, name + ".tif")
-                geotiff.save(cur_jpg, tif, x0, y0, res_unit, wkt)
+            stream = px_w>mos.JPEG_LIMIT or px_h>mos.JPEG_LIMIT or px_w*px_h>STREAM_PIXELS
+            temp=work/"export.part.tif"
+            TASK.log("流式无损拼接 %dx%d" % (px_w,px_h))
+            res=mos.mosaic_stream(work/"t",info,g,c0,c1,r0,r1,str(temp),
+                preview_jpg=str(prev),raw_preview=str(work/"source.jpg") if (cfg.get("balance") or cfg.get("watermark") or overlay_dir) else None,do_balance=bool(cfg.get('balance')),
+                do_watermark=bool(cfg.get('watermark')),overlay_dir=overlay_dir,
+                clip_polygons=polygons if do_clip else None,allow_tiles=allow_tiles,
+                progress=lambda i,t:TASK.set(cur=i,total=t),
+                stage_cb=lambda st,i,t:TASK.set(stage=st,cur=i,total=t),
+                cancel=TASK.cancel,log=TASK.log)
+            if TASK.cancel.is_set() or res['kind']=='cancelled':
+                raise InterruptedError
+            if res.get("missing",0)>qa.main_missing:
+                raise ValueError("拼接时部分文件不可读，请补片后重试")
+            TASK.set(stage="export",cur=0,total=0)
+            tif=result/(name+".tif")
+            x0,y0,_,_=mos._georef(g,c0,r0,0,0)
+            unit=g.span/g.ts
+            wkt=mos._wkt_for(info)
+            if target:
+                prod.warp(temp,tif,target,TASK)
+                temp.unlink(missing_ok=True)
                 files.append(tif)
-                TASK.log("GeoTIFF → %s" % os.path.basename(tif))
-            if fmt in ("jpg", "both"):
-                jpg = os.path.join(dst_dir, name + ".jpg")
-                if os.path.abspath(cur_jpg) != os.path.abspath(jpg):
-                    shutil.copyfile(cur_jpg, jpg)
-                base = os.path.splitext(jpg)[0]
-                with open(base + ".jgw", "w", encoding="ascii") as f:
-                    f.write("%r\n0.0\n0.0\n%r\n%r\n%r\n" % (res_unit, -res_unit, x0 + res_unit / 2.0, y0 - res_unit / 2.0))
-                with open(base + ".prj", "w", encoding="utf-8") as f:
-                    f.write(wkt)
-                files.append(jpg)
-                TASK.log("JPEG → %s" % os.path.basename(jpg))
-            sizes = {fp: _fmt_size(os.path.getsize(fp)) for fp in files if os.path.exists(fp)}
-            meta = dict(TASK.meta)
-            meta["sizes"] = sizes
-            TASK.set(files=files, preview_file=cur_jpg, out=dst_dir, meta=meta, done=True, t1=time.time())
-        TASK.log("全部完成，用时 %.0f 秒" % ((TASK.t1 or time.time()) - TASK.t0))
-
+            elif fmt!='jpg' or stream:
+                temp.replace(tif)
+                files.append(tif)
+            if fmt in ('jpg','both'):
+                if stream:
+                    TASK.log("大幅面改为 BigTIFF 和 VRT，两者请放在同一目录")
+                    files.append(prod.sidecar(tif,px_w,px_h,x0,y0,unit,wkt))
+                else:
+                    jpg=result/(name+'.jpg')
+                    with Image.open(tif if fmt=='both' else temp) as im:
+                        im.save(jpg,quality=95,subsampling=0)
+                    jpg.with_suffix('.jgw').write_text(f"{unit}\n0\n0\n{-unit}\n{x0+unit/2}\n{y0-unit/2}\n",'ascii')
+                    jpg.with_suffix('.prj').write_text(wkt,'utf8')
+                    files.append(jpg)
+                    temp.unlink(missing_ok=True)
+        if TASK.cancel.is_set():
+            raise InterruptedError
+        if cfg.get("previous") and cfg.get("previous_time") and fmt=="tiff" and not target:
+            earlier=prod.fingerprint([ds["url"], info.layer, info.tilematrixset, info.styles,
+                                     info.supported_crs, info.tile_size, cfg['previous_time'], ds.get("overlay_url")])
+            prior=base.parent/prod.safe_name(cfg['previous'])/'_work'/earlier/'t'
+            if not prior.is_dir():
+                raise ValueError("本期已导出。缺少前期瓦片，未生成建筑增减候选图")
+            diff=result/'建筑增减候选.tif'
+            stats=prod.difference(prior,work/'t',diff,info,g,(c0,c1,r0,r1),polygons if do_clip else [],
+                            allow_tiles,cfg.get('change') or {'threshold':cfg.get('threshold') or 30},TASK)
+            qa.base['change']=dict(stats,previous_time=cfg['previous_time'])
+            TASK.set(meta=dict(TASK.meta,change=stats))
+            files.append(diff)
+        qa.base.update(elapsed_sec=round(time.time()-TASK.t0,2),output_bytes=sum(f.stat().st_size for f in files),width=px_w,height=px_h)
+        qa.save()
+        files.append(qa.path)
+        TASK.log("已导出，有异常需复核" if qa.problems else "质检通过，导出完成")
+        TASK.set(files=list(map(str,files)),preview_file=str(prev or ""),meta=dict(TASK.meta,compare=bool(prev and (cfg.get("balance") or cfg.get("watermark") or overlay_dir)),
+                 sizes={str(f):_fmt_size(f.stat().st_size) for f in files}),done=True,t1=time.time())
+    except InterruptedError:
+        TASK.log("任务已停止，已下载瓦片保留")
+        TASK.set(cancelled=True,done=True,t1=time.time())
     except Exception as e:
-        tb = traceback.format_exc()
-        TASK.set(error=str(e), done=True, t1=time.time())
-        TASK.log("出错：%s" % e)
-        print(tb)
+        err = safe_error(e)
+        TASK.set(error=err, done=True, t1=time.time())
+        TASK.log("出错：%s" % err)
     finally:
         try:
             RUN_LOCK.release()
@@ -697,18 +638,21 @@ def run_job(cfg):
 
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MapForge/1.0"
+    server_version = "MapForge/3.1.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *a):
         pass
 
     # ---- 基础输出
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, extra=None):
         self.send_response(code)
+        for key,value in (extra or {}).items():
+            self.send_header(key,str(value))
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy","no-referrer")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -742,12 +686,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if p in ("/", "/index.html"):
             if (qs.get("t") or [""])[0] != TOKEN:
-                self.send_response(302)
-                self.send_header("Location", "/?t=" + TOKEN)
-                self.end_headers()
-                return
+                return self._send(403,"当前链接已失效，请双击 MapForge.exe，使用新打开的标签页。".encode("utf-8"),"text/plain; charset=utf-8")
             return self.send_file(os.path.join(WEB_DIR, "index.html"),
                                   "text/html; charset=utf-8")
+        if p in ("/label.js","/label.css"):
+            return self.send_file(os.path.join(WEB_DIR,p[1:]),
+                ("application/javascript" if p.endswith(".js") else "text/css")+"; charset=utf-8")
         if p == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
         if not p.startswith("/api/"):
@@ -762,11 +706,10 @@ class Handler(BaseHTTPRequestHandler):
                 since = 0
             return self.send_json(TASK.snap(since))
 
-        if p == "/api/tile_proxy":
-            return self._handle_tile_proxy(qs)
 
         if p == "/api/preview":
             src = TASK.preview_file
+            if src and "raw" in qs:src=os.path.join(os.path.dirname(src),"source.jpg")
             if not src or not os.path.exists(src):
                 return self._send(404, b"no preview", "text/plain")
             try:
@@ -779,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
                     im.save(buf, format="JPEG", quality=85)
                 return self._send(200, buf.getvalue(), "image/jpeg")
             except Exception as e:
-                return self.send_json({"error": str(e)}, 500)
+                return self.send_json({"error": safe_error(e)}, 500)
 
         if p == "/api/regions":
             try:
@@ -799,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(dict({"ok": True}, **regions.get_region_scope(bound)))
                 return self.send_json({"ok": True, "items": regions.list_children(adcode)})
             except Exception as e:
-                return self.send_json({"error": str(e)}, 400)
+                return self.send_json({"error": safe_error(e)}, 400)
 
         if p == "/api/services":
             provs = load_providers()
@@ -807,12 +750,12 @@ class Handler(BaseHTTPRequestHandler):
             tks = dict(conf.get("tk") or {})
             tk_out = {}
             for x in provs:
-                k = tks.get(x["id"]) or (tks.get(x["tk_group"]) if x.get("tk_group") else "")
+                k = resolve_tk(x)
                 if k:
                     tk_out[x["id"]] = k
             desktop = os.path.join(os.path.expanduser("~"), "Desktop")
             return self.send_json({
-                "providers": [{
+                "gdal": bool(production.gdal_dir()), "providers": [{
                     "id": x["id"], "name": x["name"],
                     "scope_adcode": x.get("scope_adcode") or "",
                     "scope_name": x.get("scope_name") or "",
@@ -844,6 +787,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if u.path=="/api/samples":
+                if not 0<n<=60_000_000:
+                    return self.send_json({"error":"请缩小视野后再试"},413)
+                from . import samples
+                try:
+                    return self.send_json(samples.handle(json.loads(self.rfile.read(n))))
+                except (ValueError,KeyError,TypeError,OSError,AttributeError) as e:
+                    return self.send_json({"error":str(e) if isinstance(e,ValueError)
+                                           else "样本读写失败，请检查文件和目录权限"},400)
+            if u.path=="/api/change":
+                if not 0<n<=42_000_000:
+                    return self.send_json({'error':'预览数据过大或为空'},413)
+                from . import change
+                from PIL import Image
+                params={k:v[0] for k,v in qs.items()}
+                try:
+                    start=time.perf_counter()
+                    png,stats=change.preview(self.rfile.read(n),params)
+                except (ValueError,OSError,Image.DecompressionBombError):
+                    return self.send_json({'error':'预览影像或参数无效，请缩小窗口后重试'},400)
+                if not stats['valid']:
+                    return self.send_json({'error':'没有重叠的有效影像'},400)
+                elapsed=round(time.perf_counter()-start,2)
+                if 'instances' in stats:
+                    return self.send_json(dict(image=base64.b64encode(png).decode('ascii'),
+                        objects=stats['objects'],instances=stats['instances'],elapsed=elapsed,
+                        network=stats['from_network'],geometry=stats['from_geometry'],
+                        filtered=stats['filtered'],filterReasons=stats['filter_reasons']))
+                return self._send(200,png,'image/png',{'X-Objects':stats['retained'],
+                    'X-Filtered':stats.get('filtered',0),
+                    'X-Elapsed':elapsed,'X-Network':stats.get('from_network',0),
+                    'X-Block-Roofs':stats['block_roofs'],
+                    'X-Metal-Roofs':stats['metal_roofs'],
+                    'X-Surface-Roofs':stats['surface_roofs'],
+                    'X-Percent':round(100*stats['pixels']/stats['valid'],2),
+                    'X-Review-Boxes':json.dumps(stats['boxes'],separators=(',',':')),
+                    'X-Change-Stats':json.dumps(stats['objects'])})
             raw = self.rfile.read(n) if n else b"{}"
             body = json.loads(raw or b"{}")
         except Exception:
@@ -851,26 +831,40 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             fn = {
+                "/api/maptile": self.api_maptile,
+                "/api/search": self.api_search,
                 "/api/probe": self.api_probe,
                 "/api/probe_times": self.api_probe_times,
                 "/api/estimate": self.api_estimate,
                 "/api/start": self.api_start,
                 "/api/cancel": self.api_cancel,
+                "/api/pause": self.api_pause,
+                "/api/benchmark": self.api_benchmark,
                 "/api/open": self.api_open,
                 "/api/save_tk": self.api_save_tk,
                 "/api/scope": self.api_scope,
-                "/api/bye": self.api_bye,
-                "/api/bye": self.api_bye,
                 "/api/quit": self.api_quit,
             }.get(u.path)
             if not fn:
                 return self.send_json({"error": "unknown endpoint"}, 404)
             fn(body)
         except Exception as e:
-            traceback.print_exc()
-            self.send_json({"error": str(e)}, 500)
+            pass
+            self.send_json({"error": safe_error(e)}, 500)
 
     # ---- API
+    def api_search(self, body):
+        tk=(body.get("tk") or "").strip() or resolve_tk(pick_provider("tdt_national"))
+        if not tk:raise ValueError("请先填写国家天地图许可密钥")
+        data=regions.search_tianditu(str(body["q"]).strip(),dl._parse_tks(tk)[0])
+        if body.get('scope_adcode')=='350000':
+            x,y,u,v=data['bbox']
+            if u<115.5 or x>121 or v<23.3 or y>28.6:raise ValueError("范围超出福建，请切换国家天地图")
+        self.send_json(dict(data,ok=True))
+
+    def api_maptile(self, body):
+        self._handle_tile_proxy({k:[str(v)] for k,v in body.items() if v is not None})
+
     def _handle_tile_proxy(self, qs):
         try:
             z = max(0, min(18, int((qs.get("z") or ["4"])[0])))
@@ -895,7 +889,7 @@ class Handler(BaseHTTPRequestHandler):
             tk_raw = resolve_tk(prov, "")
         first_tk = dl._parse_tks(tk_raw)[0] if tk_raw else ""
 
-        ckey = (cu or pid, ds_id, want_layer, tv, ov_on, kind_q, first_tk[:8] if first_tk else "", proxy or "", z, x, y)
+        ckey = (cu or pid, ds_id, want_layer, tv, ov_on, kind_q, production.fingerprint(first_tk), proxy or "", z, x, y)
         with _CAPS_LOCK:
             hit = _PROXY_CACHE.get(ckey)
         if hit is not None:
@@ -914,14 +908,14 @@ class Handler(BaseHTTPRequestHandler):
                         if hi == 0:
                             return False
                     ext = tim.convert("RGB").getextrema()
-                    if all(lo == hi and lo in (0, 255) for lo, hi in ext):
+                    if all(lo==hi==255 for lo,hi in ext) or all(lo==hi==0 for lo,hi in ext):
                         return False
             except Exception:
                 return False
             return True
 
         def _fetch_one(d_obj, url_k, tv_k, L, row, col, allow_blank=False):
-            rk = (url_k, tv_k or "", L, row, col)
+            rk = (url_k,d_obj.layer,d_obj.tms,tuple(d_obj.tks), tv_k or "", L, row, col)
             with _CAPS_LOCK:
                 cached = _RAW_TILE_CACHE.get(rk)
             if cached is not None:
@@ -1029,14 +1023,15 @@ class Handler(BaseHTTPRequestHandler):
                     return None
                 d0 = _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy)
                 jobs_g = [(cc, rr) for rr in range(r0, r1 + 1) for cc in range(c0, c1 + 1)]
-                canvas = Image.new("RGB", ((c1 - c0 + 1) * 256, (r1 - r0 + 1) * 256), (242, 243, 245))
+                # A missing source tile is not a light-coloured roof.
+                canvas = Image.new("RGBA", ((c1 - c0 + 1) * 256, (r1 - r0 + 1) * 256))
                 got = 0
                 for cc, rr in jobs_g:
                     bdata = _fetch_one(d0, url_str, time_v, Lz, rr, cc, allow_blank=is_lbl)
                     if bdata:
                         got += 1
                         with Image.open(io.BytesIO(bdata)) as tim:
-                            canvas.paste(tim.convert("RGB"), ((cc - c0) * 256, (rr - r0) * 256))
+                            canvas.paste(tim.convert("RGBA"), ((cc - c0) * 256, (rr - r0) * 256))
                 if not got:
                     return None
                 if ov_url_str:
@@ -1061,7 +1056,10 @@ class Handler(BaseHTTPRequestHandler):
                 py1 = (goy - s) / g_geo.span * 256.0
                 tile = canvas.crop((px0, py0, px1, py1)).resize((256, 256), Image.BILINEAR)
                 obuf = io.BytesIO()
-                tile.save(obuf, format="JPEG", quality=86)
+                if tile.getchannel("A").getextrema()[0]<255:
+                    tile.save(obuf,format="PNG",compress_level=1)
+                    return obuf.getvalue(),"image/png"
+                tile.convert("RGB").save(obuf, format="JPEG", quality=86)
                 return obuf.getvalue(), "image/jpeg"
 
         res_tile = None
@@ -1086,25 +1084,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             res_tile = None
 
-        if res_tile is None and not has_primary and kind_q != "label":
-            tdt_tk = first_tk or resolve_tk(pick_provider("tdt_national") or {"id": "tdt_national"}, "")
-            tdt_first = dl._parse_tks(tdt_tk)[0] if tdt_tk else ""
-            try:
-                if tdt_first:
-                    lyr = "img_w" if kind_q == "image" else ("ter_w" if kind_q == "terrain" else "vec_w")
-                    ov_l = "cia_w" if kind_q == "image" else ("cta_w" if kind_q == "terrain" else "cva_w")
-                    u_fb = "https://t0.tianditu.gov.cn/%s/wmts" % lyr
-                    u_ov = "https://t0.tianditu.gov.cn/%s/wmts" % ov_l
-                    i_fb = get_caps(u_fb, "", tk=tdt_first, proxy=proxy)
-                    res_tile = _compose_merc_or_geo(u_fb, i_fb, None, tdt_first, "tk", u_ov if ov_on else None)
-                if res_tile is None:
-                    u_es = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
-                    i_es = caps.make_xyz_info(u_es, 1, 18, "jpg", "Esri")
-                    res_tile = _compose_merc_or_geo(u_es, i_es, None, None, "")
-            except Exception:
-                res_tile = None
-
         if res_tile is not None:
+            if res_tile[1]=="image/png":
+                # Do not cache partial mosaics: refresh should retry gaps.
+                with Image.open(io.BytesIO(res_tile[0])) as result:
+                    if "A" in result.getbands() and result.getchannel("A").getextrema()[0]<255:
+                        return self._send(200, res_tile[0], res_tile[1])
             with _CAPS_LOCK:
                 if len(_PROXY_CACHE) > 1500:
                     _PROXY_CACHE.clear()
@@ -1204,10 +1189,55 @@ class Handler(BaseHTTPRequestHandler):
         if not body.get("bbox"):
             RUN_LOCK.release()
             return self.send_json({"error": "缺少范围"}, 400)
+        TASK.reset()
+        TASK.set(stage="prepare")
         TASK.cancel.clear()
         th = threading.Thread(target=run_job, args=(body,), daemon=True)
         th.start()
-        self.send_json({"ok": True, "token_n": TOKEN[:6]})
+        self.send_json({"ok": True})
+
+    def api_benchmark(self,body):
+        """Choose a small number of representative tiles to plan a real-network run."""
+        import math, statistics
+        p=pick_provider('fjmap_2026')
+        ds=p['datasets'][0]
+        tk=resolve_tk(p,body.get("tk",""))
+        if not tk:raise ValueError("请先设置福建 2026 的许可密钥")
+        proxy=body.get('proxy') or None
+        info=get_caps(ds['url'],tk=tk,proxy=proxy,refresh=True)
+        if info.crs_kind!='geo' or not info.time_values:
+            raise ValueError('福建时相服务有变化，请手动选择图层与范围')
+        lon,lat=119.28,26.055
+        for z in sorted((v for v in info.level_list if 16<=v<=18),reverse=True):
+            g=info.grid(z)
+            x,y=g.tile_of(lon,lat)
+            for tv in info.time_values[:3]:
+                d=dl.Downloader(ds['url'],info.layer,(info.styles or ['default'])[0],
+                       caps.pick_format(info),info.tilematrixset,tk=tk,time_value=tv,
+                       matrix_ids=info.matrix_id_map(),proxy=proxy,workers=4,timeout=8,retries=0)
+                def sample(pair):
+                    dx,dy=pair
+                    ok,b,_,msg=d.fetch(z,y+dy,x+dx)
+                    return len(b) if ok and _tile_has_content(b) else 0
+                if not sample((0,0)):continue
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    sizes=list(ex.map(sample,[(i,j) for i in (-72,-24,24,72) for j in (-72,-24,24,72)]))
+                if sum(bool(v) for v in sizes)<8:continue
+                avg=statistics.mean(sizes)
+                side=min(420,max(96,round(math.sqrt(3_000_000_000/avg))))
+                left,top=x-side//2,y-side//2
+                w,_,_,n=g.tile_bounds(left,top)
+                _,s,e,_=g.tile_bounds(left+side-1,top+side-1)
+                return self.send_json(dict(level=z,bbox=[w,s,e,n],time=tv,tiles=side**2,
+                    gb=round(avg*side**2/1e9,2),disk=round((avg+g.ts*g.ts*3)*side**2/1e9+1,1)))
+        raise ValueError('未找到覆盖充分且可访问的时相，请确认授权和网络')
+
+    def api_pause(self, body):
+        if body.get("paused") and not TASK.cancel.stop.is_set():
+            TASK.cancel.gate.clear()
+        else:
+            TASK.cancel.gate.set()
+        self.send_json({"ok": True})
 
     def api_cancel(self, body):
         TASK.cancel.set()
@@ -1216,7 +1246,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_open(self, body):
         path = body.get("path") or TASK.out
-        if not path or not os.path.exists(path):
+        if not path or not os.path.isdir(path):
             return self.send_json({"error": "路径不存在"}, 400)
         try:
             if os.name == "nt":
@@ -1228,7 +1258,7 @@ class Handler(BaseHTTPRequestHandler):
                 import subprocess
                 subprocess.Popen(["xdg-open", path])
         except Exception as e:
-            return self.send_json({"error": str(e)}, 500)
+            return self.send_json({"error": safe_error(e)}, 500)
         self.send_json({"ok": True})
 
     def api_save_tk(self, body):
@@ -1247,61 +1277,45 @@ class Handler(BaseHTTPRequestHandler):
         save_conf(conf)
         self.send_json({"ok": True})
 
-    def api_bye(self, body):
-        global _BYE_TIMER
-        with _BYE_LOCK:
-            if _BYE_TIMER is not None:
-                _BYE_TIMER.cancel()
-            _BYE_TIMER = threading.Timer(2.5, lambda: os._exit(0))
-            _BYE_TIMER.daemon = True
-            _BYE_TIMER.start()
-        self.send_json({"ok": True})
-
-    def api_bye(self, body):
-        global _BYE_TIMER
-        with _BYE_LOCK:
-            if _BYE_TIMER is not None:
-                _BYE_TIMER.cancel()
-            _BYE_TIMER = threading.Timer(2.5, lambda: os._exit(0))
-            _BYE_TIMER.daemon = True
-            _BYE_TIMER.start()
-        self.send_json({"ok": True})
-
     def api_quit(self, body):
+        if RUN_LOCK.locked():
+            return self.send_json({"error":"请先停止任务"},409)
         self.send_json({"ok": True})
         threading.Timer(0.4, lambda: os._exit(0)).start()
 
-    def api_scope(self, body):
-        name = body.get("name") or "scope.geojson"
-        b64 = body.get("b64") or ""
-        if not b64:
-            return self.send_json({"error": "没有文件内容"}, 400)
-        suffix = os.path.splitext(name)[1].lower() or ".geojson"
-        fd, tmp = tempfile.mkstemp(suffix=suffix)
-        with os.fdopen(fd, "wb") as f:
-            f.write(base64.b64decode(b64))
-        try:
-            from . import vectorio as vec
-            sc = vec.read_scope(tmp)
-            self.send_json({
-                "ok": True, "bbox": list(sc.bbox),
-                "polygons": [[r] for r in sc.rings],
-                "warning": getattr(sc, "warning", "") or "",
-                "name": os.path.basename(name),
-            })
-        except Exception as e:
-            self.send_json({"error": str(e)}, 400)
-        finally:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    def api_scope(self,body):
+        self.send_json(production.read_features(body))
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    # On Windows HTTPServer's SO_REUSEADDR can silently share a live port
+    # with another MapForge instance. Each process owns a different token.
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def serve(host="127.0.0.1", port=8765):
-    srv = ThreadingHTTPServer((host, port), Handler)
-    srv.daemon_threads = True
-    return srv
+    return LocalHTTPServer((host, port), Handler)
+
+
+def start_server(host, port):
+    for candidate in range(port, min(port + 20, 65536)):
+        try:
+            return serve(host, candidate)
+        except OSError as exc:
+            if exc.errno not in (errno.EADDRINUSE, errno.EACCES, 10048, 10013):
+                raise
+    # All preferred ports busy or reserved. Ask the OS for a free one.
+    return serve(host, 0)
+
+
+def start_url(server):
+    host, port = server.server_address[:2]
+    return "http://%s:%d/?t=%s" % (host, port, quote(TOKEN, safe=""))
 
 
 def main(argv=None):
@@ -1313,22 +1327,16 @@ def main(argv=None):
     ap.add_argument("--token", default=None, help="固定访问令牌（默认随机）")
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args(argv)
+    if a.host not in ("localhost","127.0.0.1"):ap.error("仅支持本机访问")
 
     global TOKEN
     if a.token:
         TOKEN = a.token
 
-    port = a.port
-    for _ in range(20):
-        try:
-            srv = serve(a.host, port)
-            break
-        except OSError:
-            port += 1
-    else:
-        raise SystemExit("找不到可用端口")
-
-    url = "http://%s:%d/?t=%s" % (a.host, port, TOKEN)
+    if not 0 <= a.port <= 65535:
+        ap.error("端口必须在 0 到 65535 之间")
+    srv = start_server(a.host, a.port)
+    url = start_url(srv)
     print("MapForge 已启动：%s" % url)
     print("按 Ctrl+C 停止")
     if not a.no_browser:

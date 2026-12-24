@@ -71,7 +71,7 @@ def _load_tile_for_paste(path):
         return tile_im.convert("RGB"), None
 
 
-def _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=None):
+def _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=None, raw=False):
     ts = grid.ts
     cols = c1 - c0 + 1
     W = cols * ts
@@ -108,7 +108,7 @@ def _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=None):
                 _paste_tile(band, p, (x, y))
             except Exception:
                 miss += 1
-    return np.asarray(band, dtype=np.float32), miss
+    return np.asarray(band, dtype=np.uint8 if raw else np.float32), miss
 
 
 def _luma(arr_f32):
@@ -196,7 +196,7 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                   dst_vrt=None, preview_jpg=None,
                   do_balance=False, do_watermark=False,
                   overlay_dir=None, clip_polygons=None, allow_tiles=None,
-                  progress=None, stage_cb=None, cancel=None, log=print):
+                  progress=None, stage_cb=None, cancel=None, log=print, raw_preview=None):
     from . import balance as bal
     from . import geotiff
     from . import regions
@@ -318,8 +318,26 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
         pw, ph = max(1, int(round(W * scale))), max(1, int(round(H * scale)))
         prev_im = Image.new("RGB", (pw, ph), (255, 255, 255))
 
+    if raw_preview:
+        original = Image.new("RGB",prev_im.size,"white")
+        # Sample a small preview directly from cached source tiles.
+        for ri,r in enumerate(range(r0,r1+1)):
+            if cancel is not None and cancel.is_set():raise InterruptedError
+            t,b=round(ri*ph/rows),round((ri+1)*ph/rows)
+            if t==b: continue
+            for ci,c in enumerate(range(c0,c1+1)):
+                if allow_tiles is not None and (c,r) not in allow_tiles:continue
+                l,right=round(ci*pw/cols),round((ci+1)*pw/cols)
+                if l==right:continue
+                path=_tile_path(out_dir,grid.L,c,r)
+                if path:
+                    with Image.open(path) as im:
+                        im.draft('RGB',(right-l,b-t))
+                        original.paste(im.convert("RGB").resize((right-l,b-t),Image.BILINEAR),(l,t))
+        original.save(raw_preview,quality=85)
+
     def _emit_row(tw, ri_abs, arr_row_f32):
-        u8 = np.clip(arr_row_f32, 0, 255).astype(np.uint8)
+        u8 = arr_row_f32 if arr_row_f32.dtype == np.uint8 else np.clip(arr_row_f32, 0, 255).astype(np.uint8)
         row_im = Image.fromarray(u8)
         if overlay_dir:
             r_abs = r0 + ri_abs
@@ -353,7 +371,7 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                 for ri, r in enumerate(range(r0, r1 + 1)):
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError()
-                    arr_r, m_r = _assemble_rows(out_dir, grid, c0, c1, r, r + 1, allow_tiles=allow_tiles)
+                    arr_r, m_r = _assemble_rows(out_dir, grid, c0, c1, r, r + 1, allow_tiles=allow_tiles, raw=bal_field is None)
                     miss += m_r
                     if bal_field is not None:
                         y0_r = ri * ts

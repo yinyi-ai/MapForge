@@ -7,10 +7,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import requests
-from requests.adapters import HTTPAdapter
+try:
+    import requests
+except ImportError:
+    from pip._vendor import requests
+HTTPAdapter=requests.adapters.HTTPAdapter
 
-UA = "MapForge/1.2 (OGC WMTS/XYZ Client)"
+UA = "MapForge/2.0 (OGC WMTS/XYZ Client)"
 
 
 def _expand_hosts(url):
@@ -47,7 +50,7 @@ class Downloader:
         self.time_value = time_value
         self.matrix_ids = matrix_ids or {}
         self.proxy = (proxy or "").strip() or None
-        self.workers = max(1, int(workers))
+        self.workers = max(1, min(64, int(workers)))
         self.delay = max(0.0, float(delay))
         self.retries = retries
         self.timeout = timeout
@@ -161,107 +164,98 @@ class Downloader:
                     continue
                 last = "HTTP %d %s" % (r.status_code, ct)
             except requests.RequestException as e:
-                last = "网络异常：%s" % e
+                last = "网络异常：" + type(e).__name__
             time.sleep((2 ** min(attempt, 4)) * 0.3 + random.random() * 0.25)
         return False, None, None, last
 
-    def _scan_existing(self, out_dir, level):
-        existing = set()
-        lvl_dir = os.path.join(out_dir, str(level))
-        if not os.path.isdir(lvl_dir):
-            return existing
-        try:
-            with os.scandir(lvl_dir) as it_c:
-                for ce in it_c:
-                    if not ce.is_dir():
-                        continue
-                    try:
-                        c_int = int(ce.name)
-                    except ValueError:
-                        continue
-                    with os.scandir(ce.path) as it_r:
-                        for re_ in it_r:
-                            if not re_.is_file():
-                                continue
-                            stem, ext = os.path.splitext(re_.name)
-                            if ext.lower() in (".jpg", ".png", ".img") and re_.stat().st_size > 0:
-                                try:
-                                    existing.add((c_int, int(stem)))
-                                except ValueError:
-                                    pass
-        except OSError:
-            pass
-        return existing
-
     def run(self, jobs, out_dir, level, progress=None, cancel=None, resume=True):
-        os.makedirs(out_dir, exist_ok=True)
+        """Bound outstanding work independently of the size of the job."""
+        from concurrent.futures import wait, FIRST_COMPLETED
+        from PIL import Image
+        import io
+        from pathlib import Path
+        root = Path(out_dir) / str(level)
+        root.mkdir(exist_ok=True, parents=True)
         total = len(jobs)
-        done = skip = fail = 0
+        done = skip = 0
         failed = []
-        made_dirs = set()
+        self.blank = []
+        self.transferred = 0
+        expected = getattr(self, 'tile_size', 256)
 
-        if resume and total > 500:
-            existing = self._scan_existing(out_dir, level)
-            pending = []
-            for j in jobs:
-                if j in existing:
-                    skip += 1
-                else:
-                    pending.append(j)
-        else:
-            pending = list(jobs)
-
-        if not pending:
-            if progress:
-                progress(total, total, done, skip, fail)
-            return done, skip, fail, failed
-
-        step_cb = max(20, min(200, total // 100 or 20))
+        def check(raw):
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.size != (expected, expected):
+                    raise ValueError('瓦片尺寸不匹配')
+                im.load()
+                if 'A' in im.getbands() and im.getchannel('A').getextrema()[1] == 0:
+                    return True
+                ext = im.convert('RGB').getextrema()
+                return all(lo == hi == 255 for lo, hi in ext) or all(lo == hi == 0 for lo, hi in ext)
 
         def work(job):
             col, row = job
-            d = os.path.join(out_dir, str(level), str(col))
-            if resume and total <= 500:
-                for e in ("jpg", "png", "img"):
-                    p = os.path.join(d, "%d.%s" % (row, e))
-                    if os.path.exists(p) and os.path.getsize(p) > 0:
-                        return "skip", job, ""
+            folder = root / str(col)
+            if cancel is not None and cancel.is_set():
+                return 'cancel', 0, False, ''
+            if resume:
+                for ext in ('jpg','png','img'):
+                    old = folder / f'{row}.{ext}'
+                    if not old.is_file():
+                        continue
+                    try:
+                        blank = check(old.read_bytes())
+                        if not blank or not getattr(self, 'repair_blank', False):
+                            return 'skip', 0, blank, ''
+                    except (ValueError, OSError, SyntaxError):
+                        pass
+                    old.unlink(missing_ok=True)
             ok, data, ext, msg = self.fetch(level, row, col)
             if self.delay:
                 time.sleep(self.delay)
-            if ok:
-                try:
-                    if d not in made_dirs:
-                        os.makedirs(d, exist_ok=True)
-                        with self._lock:
-                            made_dirs.add(d)
-                    with open(os.path.join(d, "%d.%s" % (row, ext)), "wb") as f:
-                        f.write(data)
-                except OSError as e:
-                    return "fail", job, "写入失败：%s" % e
-                return "ok", job, ""
-            return "fail", job, msg
+            if not ok:
+                return 'fail', 0, False, msg
+            try:
+                blank = check(data)
+                folder.mkdir(exist_ok=True)
+                tmp = folder / f'{row}.part'
+                tmp.write_bytes(data)
+                tmp.replace(folder / f'{row}.{ext}')
+                return 'ok', len(data), blank, ''
+            except (ValueError, OSError, SyntaxError) as e:
+                return 'fail', 0, False, str(e)
 
-        with ThreadPoolExecutor(max_workers=self.workers) as ex:
-            futs = {ex.submit(work, j): j for j in pending}
-            n = skip
-            for fut in as_completed(futs):
+        iterator = iter(jobs)
+        pending = {}
+        last = 0
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            while True:
                 if cancel is not None and cancel.is_set():
-                    for f in futs:
-                        f.cancel()
+                    for fut in pending:
+                        fut.cancel()
                     break
-                st, job, msg = fut.result()
-                n += 1
-                with self._lock:
-                    if st == "ok":
+                while len(pending) < self.workers * 3:
+                    j = next(iterator, None)
+                    if j is None:
+                        break
+                    pending[pool.submit(work, j)] = j
+                if not pending:
+                    break
+                ready, _ = wait(pending, timeout=.3, return_when=FIRST_COMPLETED)
+                for fut in ready:
+                    j = pending.pop(fut)
+                    st, size, blank, msg = fut.result()
+                    if st == 'ok':
                         done += 1
-                    elif st == "skip":
+                        self.transferred += size
+                    elif st == 'skip':
                         skip += 1
-                    else:
-                        fail += 1
-                        if len(failed) < 5000:
-                            failed.append((job, msg))
-                if progress and (n % step_cb == 0 or n == total):
-                    progress(n, total, done, skip, fail)
-
-        return done, skip, fail, failed
+                    elif st == 'fail':
+                        failed.append((j, msg))
+                    if blank:
+                        self.blank.append(j)
+                n = done + skip + len(failed)
+                if progress and (time.monotonic() - last >= .25 or n == total):
+                    progress(n,total,done,skip,len(failed))
+                    last = time.monotonic()
+        return done, skip, len(failed), failed

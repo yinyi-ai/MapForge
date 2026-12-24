@@ -5,7 +5,10 @@ import os
 import time
 
 import numpy as np
-import requests
+try:
+    import requests
+except ImportError:
+    from pip._vendor import requests
 from PIL import Image, ImageDraw, ImageFilter
 
 from . import grid as gridmod

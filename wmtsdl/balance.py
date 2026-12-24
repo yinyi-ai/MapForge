@@ -105,12 +105,27 @@ def compute_field(mean, std, sigma=2.0, strength=0.8, protect=True, log=print):
         log("[匀色] ⚠ 有效块过少（%dx%d），已跳过" % (mean.shape[1], mean.shape[0]))
         return None
     st = _Stats(mean, std, valid)
-    tm = np.stack([_gauss_blur(mean[:, :, c], sigma) for c in range(3)], axis=2)
-    ts = np.stack([_gauss_blur(std[:, :, c], sigma) for c in range(3)], axis=2)
-    g, o = _gain_offset(st, tm, ts, valid, protect=protect)
-    if strength < 1.0:
-        g = 1.0 + (g - 1.0) * strength
-        o = o * strength
+    # Downweight low-texture water and avoid borrowing statistics across
+    # strong spectral boundaries. Weighted first and second moments avoid
+    # propagating empty white border blocks into valid cells.
+    colour = mean / np.maximum(mean.sum(axis=2,keepdims=True),1)
+    water=(colour[:,:,2]>colour[:,:,0]+.025)&(std.mean(axis=2)<20)
+    valid &= (mean.min(axis=2)<252)&(mean.max(axis=2)>3)
+    tm,ts=mean.copy(),std.copy()
+    for mask in (valid&water,valid&~water):
+        if not mask.any():continue
+        w=mask.astype(np.float32)
+        norm=np.maximum(_gauss_blur(w,sigma),1e-6)
+        for ch in range(3):
+            for source,dest in ((mean,tm),(std,ts)):
+                local=_gauss_blur(w*source[:,:,ch],sigma)/norm
+                dest[:,:,ch][mask]=local[mask]
+    g,o=_gain_offset(st,tm,ts,valid,protect=False)
+    alpha=np.where(water,0.40,1.0)*valid*strength
+    g=1.+(g-1.)*alpha[:,:,None]
+    o=np.clip(o,-32,32)*alpha[:,:,None]
+    g,o=g.astype(np.float32),o.astype(np.float32)
+    log("[匀色] 低纹理水域候选 %d 块，分区平滑" % int(water.sum()))
     log("[匀色] 增益范围 %.3f~%.3f，强度 %.2f" % (g.min(), g.max(), strength))
     return g, o
 
@@ -123,21 +138,29 @@ def _interp_strip(grid, W, H, y0, y1):
     fy = np.clip((ys + 0.5) * bh / H - 0.5, 0.0, max(0, bh - 1))
     iy0 = np.floor(fy).astype(np.int32)
     iy1 = np.minimum(iy0 + 1, bh - 1)
-    wy = (fy - iy0)[:, None, None]
+    wy = (fy - iy0).astype(np.float32)[:, None, None]
 
     fx = np.clip((xs + 0.5) * bw / W - 0.5, 0.0, max(0, bw - 1))
     ix0 = np.floor(fx).astype(np.int32)
     ix1 = np.minimum(ix0 + 1, bw - 1)
-    wx = (fx - ix0)[None, :, None]
+    wx = (fx - ix0).astype(np.float32)[None, :, None]
 
     row_i = grid[iy0] * (1.0 - wy) + grid[iy1] * wy
     return row_i[:, ix0, :] * (1.0 - wx) + row_i[:, ix1, :] * wx
 
 
 def apply_strip(arr_f32, g, o, W, H, y0, y1):
-    Gs = _interp_strip(g, W, H, y0, y1)
-    Os = _interp_strip(o, W, H, y0, y1)
-    return np.clip(arr_f32 * Gs + Os, 0, 255)
+    out = np.empty_like(arr_f32,dtype=np.float32)
+    step = max(1, 400000 // W)
+    for a in range(y0,y1,step):
+        b=min(y1,a+step)
+        block=arr_f32[a-y0:b-y0]
+        Gs=_interp_strip(g,W,H,a,b)
+        Os=_interp_strip(o,W,H,a,b)
+        corrected=np.clip(block*Gs+Os,0,255)
+        corrected[np.all(block==255,axis=2)]=255
+        out[a-y0:b-y0]=corrected
+    return out
 
 
 def balance_image(src, dst, block=512, sigma=2.0, strength=0.8,

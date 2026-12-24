@@ -72,7 +72,7 @@ class BigTiffStreamWriter:
         self.close()
 
     def write_strip(self, raw_rgb_bytes):
-        comp = zlib.compress(raw_rgb_bytes, 6)
+        comp = zlib.compress(raw_rgb_bytes, 1)
         off = self.f.tell()
         self.f.write(comp)
         self.offsets.append(off)
@@ -128,7 +128,7 @@ class BigTiffStreamWriter:
             self.f = None
 
 
-def save(im, dst, x0, y0, res, wkt, compression="tiff_jpeg", bigtiff=False):
+def save(im, dst, x0, y0, res, wkt, compression="tiff_adobe_deflate", bigtiff=False):
     if isinstance(im, str):
         im = Image.open(im)
     im = im.convert("RGB")

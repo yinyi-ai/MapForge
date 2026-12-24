@@ -13,3 +13,19 @@ _backup*/
 patch*.json
 !docs/*.jpg
 !docs/*.png
+
+# Local credentials, imagery, annotation data and portable builds
+.env
+.env.*
+config.json
+*.local.json
+*.log
+*.mbtiles
+*.tiff
+*.zip
+*.7z
+runtime/
+.venv/
+建筑训练样本/
+导出/
+wmtsdl/web/fuzhou/
