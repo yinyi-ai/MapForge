@@ -12,9 +12,14 @@ class Launcher {
         info.UseShellExecute=false;
         info.CreateNoWindow=true;
         try {
-            using(var p=Process.Start(info)) { p.WaitForExit();
-                if(p.ExitCode!=0) MessageBox.Show("MapForge startup failed. Check runtime and source folders.");
-                return p.ExitCode; }
+            // Python owns the instance lock. Do not keep an idle launcher.
+            using(var p=Process.Start(info)) {
+                if(p.WaitForExit(800) && p.ExitCode!=0) {
+                    MessageBox.Show("MapForge startup failed. Check runtime and source folders.");
+                    return p.ExitCode;
+                }
+            }
+            return 0;
         } catch(Exception ex){MessageBox.Show(ex.Message,"MapForge"); return 1;}
     }
 }

@@ -55,15 +55,7 @@ _PROXY_DL_CACHE = {}
 _INFLIGHT = {}
 _PROXY_SEM = threading.Semaphore(16)
 _FJ_SEM = threading.Semaphore(6)
-_BYE_TIMER = None
-_BYE_LOCK = threading.Lock()
 
-def _cancel_bye():
-    global _BYE_TIMER
-    with _BYE_LOCK:
-        if _BYE_TIMER is not None:
-            _BYE_TIMER.cancel()
-            _BYE_TIMER = None
 
 def _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy):
     key = (url_str, info_obj.layer or "", time_v or "", tk_str or "", proxy or "")
@@ -638,7 +630,7 @@ def run_job(cfg):
 
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MapForge/3.1.0"
+    server_version = "MapForge/3.2.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *a):
@@ -679,7 +671,6 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
-        _cancel_bye()
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         p = u.path
@@ -785,6 +776,18 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         if not self._auth(qs):
             return
+        life = getattr(getattr(self, "server", None), "lifetime", None)
+        if life is None:
+            return self._post(u, qs)
+        if not life.begin():
+            self.close_connection = True
+            return self.send_json({"error":"工作台正在退出"}, 503)
+        try:
+            return self._post(u, qs)
+        finally:
+            life.end()
+
+    def _post(self, u, qs):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if u.path=="/api/samples":
@@ -843,6 +846,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/open": self.api_open,
                 "/api/save_tk": self.api_save_tk,
                 "/api/scope": self.api_scope,
+                "/api/page": self.api_page,
                 "/api/quit": self.api_quit,
             }.get(u.path)
             if not fn:
@@ -1277,11 +1281,22 @@ class Handler(BaseHTTPRequestHandler):
         save_conf(conf)
         self.send_json({"ok": True})
 
-    def api_quit(self, body):
-        if RUN_LOCK.locked():
-            return self.send_json({"error":"请先停止任务"},409)
+    def api_page(self, body):
+        key = body.get("id")
+        if not isinstance(key, str) or not 1 <= len(key) <= 64:
+            return self.send_json({"error":"页面编号无效"}, 400)
+        life = getattr(self.server, "lifetime", None)
+        if life:
+            life.page(key, body.get("closed") is True)
         self.send_json({"ok": True})
-        threading.Timer(0.4, lambda: os._exit(0)).start()
+
+    def api_quit(self, body):
+        life = getattr(self.server, "lifetime", None)
+        if RUN_LOCK.locked() or (life and not life.quit(RUN_LOCK)):
+            return self.send_json({"error":"仍有任务或请求正在处理，请稍后退出"},409)
+        self.send_json({"ok": True})
+        if not life:
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     def api_scope(self,body):
         self.send_json(production.read_features(body))
@@ -1335,18 +1350,39 @@ def main(argv=None):
 
     if not 0 <= a.port <= 65535:
         ap.error("端口必须在 0 到 65535 之间")
-    srv = start_server(a.host, a.port)
-    url = start_url(srv)
-    print("MapForge 已启动：%s" % url)
-    print("按 Ctrl+C 停止")
-    if not a.no_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    from .lifecycle import Instance, Lifetime
+    instance = Instance()
+    if not instance.acquire(reopen=not a.no_browser):
+        print("MapForge 已在运行，复用已有服务。")
+        return
     try:
-        srv.serve_forever()
+        with start_server(a.host, a.port) as srv:
+            srv.timeout = 0.4
+            srv.lifetime = life = Lifetime(auto=not a.no_browser)
+            url = start_url(srv)
+            print("MapForge 已启动：%s" % url)
+            print("按 Ctrl+C 停止")
+            def open_window():
+                life.opening()
+                threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+            # Collapse simultaneous launches into one request.
+            pending = instance.requested()
+            if pending or not a.no_browser:
+                open_window()
+            next_check = time.monotonic() + 0.5
+            while True:
+                srv.handle_request()
+                now = time.monotonic()
+                if now >= next_check:
+                    if instance.requested():
+                        open_window()
+                    if life.finished(RUN_LOCK):
+                        break
+                    next_check = now + 0.4
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
-        srv.server_close()
+        instance.close()
 
 
 if __name__ == "__main__":

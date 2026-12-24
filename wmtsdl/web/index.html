@@ -231,7 +231,7 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
   <div class="left">
     <div class="brand">
       <div class="mark"></div>
-      <div><h1>MapForge</h1><p>多源影像工作台 · 3.1</p></div><button class="mbtn" id="liveTest">福建实测 · 约 3 GB</button><button class="mbtn" id="quit">退出</button>
+      <div><h1>MapForge</h1><p>多源影像工作台 · 3.2</p></div><button class="mbtn" id="liveTest">福建实测 · 约 3 GB</button><button class="mbtn" id="quit" title="退出所有页面共用的本地服务">退出</button>
     </div>
     <div class="group">
       <div class="gh"><span>服务</span><em id="svcMeta"></em></div>
@@ -470,6 +470,23 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
 </dialog>
 <script>
 const TOKEN = new URLSearchParams(location.search).get('t') || '';
+// Each tab owns a lease. pagehide also runs for navigation and bfcache.
+const tabId = crypto.randomUUID();
+let pageTimer;
+function reportPage(closed=false){
+  fetch('/api/page',{method:'POST',keepalive:true,
+    headers:{'Content-Type':'application/json','X-Token':TOKEN},
+    body:JSON.stringify({id:tabId,closed})}).catch(()=>{});
+}
+function watchPage(){
+  clearInterval(pageTimer);
+  reportPage();
+  pageTimer=setInterval(()=>reportPage(),25000);
+}
+addEventListener('pageshow',watchPage);
+addEventListener('pagehide',()=>{clearInterval(pageTimer);reportPage(true)});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)reportPage()});
+watchPage();
 const $ = id => document.getElementById(id);
 async function get(p){
   try{
