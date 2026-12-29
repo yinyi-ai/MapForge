@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """中国省市县行政区划查询、边界获取与瓦片/像素裁剪。"""
 import json
+import hashlib
 import os
 import time
 
@@ -23,7 +24,9 @@ def _cache_file(name):
     return os.path.join(CACHE_DIR, name)
 
 
-def _fetch_json(url, cache_name, timeout=15):
+def _fetch_json(url, cache_name, timeout=15, proxy=None):
+    if proxy:
+        cache_name = hashlib.sha256(proxy.encode()).hexdigest()[:16] + "_" + cache_name
     cp = _cache_file(cache_name)
     if os.path.exists(cp):
         try:
@@ -32,7 +35,8 @@ def _fetch_json(url, cache_name, timeout=15):
                     return json.load(f)
         except Exception:
             pass
-    r = requests.get(url, headers=HEADERS, timeout=timeout)
+    r = requests.get(url, headers=HEADERS, timeout=timeout,
+                     proxies={"http":proxy,"https":proxy} if proxy else None)
     r.raise_for_status()
     data = r.json()
     try:
@@ -64,10 +68,10 @@ def _bbox_from_polygons(polys):
     return [min(xs), min(ys), max(xs), max(ys)]
 
 
-def list_children(adcode="100000"):
+def list_children(adcode="100000", proxy=None):
     code = str(adcode or "100000").strip()
     try:
-        gj = _fetch_json("%s/%s_full.json" % (DATAV_BASE, code), "%s_full.json" % code)
+        gj = _fetch_json("%s/%s_full.json" % (DATAV_BASE, code), "%s_full.json" % code, proxy=proxy)
     except requests.HTTPError as e:
         if e.response is not None and e.response.status_code == 404:
             return []
@@ -88,9 +92,9 @@ def list_children(adcode="100000"):
     return items
 
 
-def get_region_scope(adcode):
+def get_region_scope(adcode, proxy=None):
     code = str(adcode).strip()
-    gj = _fetch_json("%s/%s.json" % (DATAV_BASE, code), "%s.json" % code)
+    gj = _fetch_json("%s/%s.json" % (DATAV_BASE, code), "%s.json" % code, proxy=proxy)
     fts = gj.get("features") or ([gj] if gj.get("geometry") else [])
     polys = []
     name = code
@@ -105,7 +109,7 @@ def get_region_scope(adcode):
     return {"adcode": code, "name": name, "bbox": bbox, "polygons": polys}
 
 
-def search_tianditu(keyword, tk):
+def search_tianditu(keyword, tk, proxy=None):
     if not tk:
         raise ValueError("使用关键词查找行政区划需要先填写天地图密钥 (tk)")
     url = "https://api.tianditu.gov.cn/administrative"
@@ -117,7 +121,8 @@ def search_tianditu(keyword, tk):
         "needPolygon": "true",
         "needPre": "true",
     }, ensure_ascii=False)
-    r = requests.get(url, params={"postStr": post_str, "tk": tk}, timeout=15)
+    r = requests.get(url, params={"postStr": post_str, "tk": tk}, timeout=15,
+                     proxies={"http":proxy,"https":proxy} if proxy else None)
     r.raise_for_status()
     res = r.json()
     items = res.get("data") or []
@@ -176,37 +181,78 @@ def polygons_to_pixels(polygons, grid, c0, r0):
     return out
 
 
+def _union_mask(size, polygons, scale=1, y_off=0):
+    mask = Image.new("L", size, 0)
+    draw = ImageDraw.Draw(mask)
+    for poly in polygons:
+        # Round in band coordinates before translating to a local mask.
+        outer = [(int(x/scale), int((y-y_off)/scale)) for x, y in poly[0]]
+        if len(poly) == 1:
+            draw.polygon(outer, fill=255)
+            continue
+        xs, ys = zip(*outer)
+        left, top = max(0, min(xs)), max(0, min(ys))
+        right, bottom = min(size[0], max(xs)+1), min(size[1], max(ys)+1)
+        if left >= right or top >= bottom:
+            continue
+        # Paste only visible pixels. A hole must never erase another feature.
+        layer = Image.new("L", (right-left, bottom-top), 0)
+        local = ImageDraw.Draw(layer)
+        local.polygon([(x-left, y-top) for x, y in outer], fill=255)
+        for ring in poly[1:]:
+            local.polygon([(int(x/scale)-left, int((y-y_off)/scale)-top)
+                           for x, y in ring], fill=0)
+        mask.paste(255, (left, top, right, bottom), layer)
+    return mask
+
+
+class MaskTiles:
+    """Keep a single byte per tile for counting, iteration and membership."""
+    def __init__(self, mask, c0, r0):
+        self.mask = mask
+        self.c0, self.r0 = c0, r0
+        self.size = int(np.count_nonzero(mask))
+
+    def __len__(self):
+        return self.size
+
+    def __contains__(self, point):
+        col, row = point
+        x, y = col-self.c0, row-self.r0
+        h, w = self.mask.shape
+        return 0 <= x < w and 0 <= y < h and bool(self.mask[y,x])
+
+    def __iter__(self):
+        for y, row in enumerate(self.mask, self.r0):
+            for x in np.flatnonzero(row):
+                yield self.c0+int(x), y
+
+
 def filter_tiles(grid, c0, c1, r0, r1, polygons):
     cols = c1 - c0 + 1
     rows = r1 - r0 + 1
     px_polys = polygons_to_pixels(polygons, grid, c0, r0)
     if not px_polys:
-        return [(c, r) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
-    ts = grid.ts
-    mask_im = Image.new("L", (cols, rows), 0)
-    draw = ImageDraw.Draw(mask_im)
-    for poly in px_polys:
-        draw.polygon([(x / ts, y / ts) for x, y in poly[0]], fill=255)
-        for hole in poly[1:]:
-            draw.polygon([(x / ts, y / ts) for x, y in hole], fill=0)
+        return MaskTiles(np.ones((rows,cols),dtype=bool),c0,r0)
+    mask_im = _union_mask((cols,rows),px_polys,scale=grid.ts)
     mask_im = mask_im.filter(ImageFilter.MaxFilter(3))
     m = np.asarray(mask_im) > 0
     if not m.any():
-        return [(c, r) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
-    return [(c0 + ci, r0 + ri) for ri in range(rows) for ci in range(cols) if m[ri, ci]]
+        m.fill(True)
+    return MaskTiles(m,c0,r0)
+
+
+def strip_mask(w, h, px_polygons, y_off):
+    """Visible pixels in a band of the source grid, including polygon holes."""
+    mask_im = _union_mask((w,h),px_polygons,y_off=y_off)
+    return np.asarray(mask_im) != 0
 
 
 def clip_strip(u8_strip, px_polygons, y_off, fill_color=(255, 255, 255)):
     if not px_polygons:
         return u8_strip
     h, w = u8_strip.shape[:2]
-    mask_im = Image.new("L", (w, h), 0)
-    draw = ImageDraw.Draw(mask_im)
-    for poly in px_polygons:
-        draw.polygon([(x, y - y_off) for x, y in poly[0]], fill=255)
-        for hole in poly[1:]:
-            draw.polygon([(x, y - y_off) for x, y in hole], fill=0)
-    m = np.asarray(mask_im) == 0
+    m = ~strip_mask(w,h,px_polygons,y_off)
     if m.any():
         u8_strip[m] = fill_color
     return u8_strip

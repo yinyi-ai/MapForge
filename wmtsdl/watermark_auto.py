@@ -73,7 +73,8 @@ def remove(src, dst, dx=512, dy=1024, drop=8.0, thr=None, grow=1,
             Image.fromarray((model.alpha*255).astype(np.uint8)).save(os.path.join(debug,"alpha.png"))
         arr = np.array(im)
         im.close()
-        done = wm_restore.restore_strip(arr,0,cfg,cancel,progress)
+        diagnostics={"counts":{},"samples":[]}
+        done = wm_restore.restore_strip(arr,0,cfg,cancel,progress,diagnostics=diagnostics)
     except InterruptedError:
         return {"done":0,"cancelled":True}
     total_boxes = sum(1 for j in range((H-1-y)//dy+1)
@@ -99,7 +100,11 @@ def remove(src, dst, dx=512, dy=1024, drop=8.0, thr=None, grow=1,
         except Exception as e:
             log("[水印] TIFF 输出失败：%s" % e)
     log("[水印] 完成 %d 处 → %s" % (done, dst))
-    return {"boxes": total_boxes, "done": done, "mask": int(np.count_nonzero(model.alpha)), "located": (x, y, w, h)}
+    review=wm_restore.review_message(diagnostics)
+    if review:
+        log(review)
+    return {"boxes": total_boxes, "done": done, "mask": int(np.count_nonzero(model.alpha)),
+            "located": (x, y, w, h), "review": diagnostics}
 
 
 def _cli():

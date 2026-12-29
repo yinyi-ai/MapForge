@@ -90,11 +90,18 @@ class Quality:
         if failed:
             self.task.log('失败原因 · '+str(failed[0][1]).split('：')[0][:45])
         self.task.log(f'{label} L{g.L} · 缺失 {len(failed)} · 疑似空白 {len(blank)}')
-    def save(self):
+    def save(self, files=()):
         stats=dict(total=self.total,valid=self.valid,missing=self.missing,blank=self.blank,
             overlay_missing=self.ov_missing,bytes=self.downloaded,coverage=round(100*self.valid/self.total,3))
-        self.path.write_text(json.dumps(dict(self.base,**stats,issues=self.problems),ensure_ascii=False,indent=2),'utf8')
-        self.task.set(files=[str(self.path)],meta=dict(self.task.meta,quality=stats,issues=self.problems[:800],bytes=self.downloaded))
+        tmp = self.path.with_suffix(".json.part")
+        try:
+            with tmp.open("w",encoding="utf8") as output:
+                json.dump(dict(self.base,**stats,issues=self.problems),output,ensure_ascii=False,indent=2)
+            tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.task.set(files=[str(f) for f in (*files,self.path)],
+                      meta=dict(self.task.meta,quality=stats,issues=self.problems[:800],bytes=self.downloaded))
 
 def sidecar(tif,w,h,x,y,res,wkt):
     vrt=tif.with_suffix('.vrt')

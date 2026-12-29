@@ -10,6 +10,8 @@
 这样对任何遵循 WMTS 标准全球金字塔的服务都成立。
 """
 import math
+from bisect import bisect_right
+from collections import Counter, defaultdict
 
 GEO = "geo"
 MERC = "merc"
@@ -115,6 +117,79 @@ class Grid:
         if self.kind == MERC:
             return (self.span / self.ts) * math.cos(math.radians(lat))
         return (self.span / self.ts) * 111194.87428468118
+
+
+class TileSelection:
+    """Disjoint row bands of inclusive column intervals, reusable across passes."""
+    def __init__(self, grid, picked):
+        events = defaultdict(list)
+        for z, x, y in picked:
+            if not all(type(v) is int for v in (z,x,y)) or not 0 <= z <= 30 or not (
+                    0 <= x < 1 << z and 0 <= y < 1 << z):
+                raise ValueError("选片坐标无效，请重新选择")
+            shift = grid.L-z
+            if shift >= 0:
+                left, right = x << shift, ((x+1) << shift)-1
+            else:
+                left = right = x >> -shift
+            if grid.kind == MERC:
+                if shift >= 0:
+                    top, bottom = y << shift, ((y+1) << shift)-1
+                else:
+                    top = bottom = y >> -shift
+            else:
+                # Compute shared edges from the same row index. In particular,
+                # the equator must be exactly zero on both sides of a seam.
+                def row_edge(row):
+                    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2*row/(1 << z)))))
+                    return (90-lat)/grid.span
+                top = math.floor(row_edge(y))
+                bottom = math.ceil(row_edge(y+1))-1
+            events[top].append(((left,right),1))
+            events[bottom+1].append(((left,right),-1))
+        if not events:
+            raise ValueError("未选中有效瓦片")
+        active = Counter()
+        self.bands = []
+        self.size = 0
+        rows = sorted(events)
+        for top, stop in zip(rows,rows[1:]):
+            for interval, delta in events[top]:
+                active[interval] += delta
+                if not active[interval]:
+                    del active[interval]
+            if not active:
+                continue
+            spans = []
+            for a,b in sorted(active):
+                if spans and a <= spans[-1][1]+1:
+                    spans[-1] = (spans[-1][0],max(b,spans[-1][1]))
+                else:
+                    spans.append((a,b))
+            self.size += (stop-top)*sum(b-a+1 for a,b in spans)
+            self.bands.append((top,stop,spans))
+        self.starts = [top for top,_,_ in self.bands]
+        self.bounds = (min(s[0][0] for _,_,s in self.bands),
+                       max(s[-1][1] for _,_,s in self.bands), rows[0], rows[-1]-1)
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        for top,stop,spans in self.bands:
+            for row in range(top,stop):
+                for left,right in spans:
+                    for col in range(left,right+1):
+                        yield col,row
+
+    def __contains__(self, point):
+        col,row = point
+        i = bisect_right(self.starts,row)-1
+        if i < 0:
+            return False
+        _,stop,spans = self.bands[i]
+        j = bisect_right(spans,(col,math.inf))-1
+        return row < stop and j >= 0 and col <= spans[j][1]
 
 
 def pretty_res(grid, lat):

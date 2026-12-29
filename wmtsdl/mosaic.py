@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 
 from . import grid as gridmod
+from .tile_image import has_alpha, on_white
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -52,22 +53,18 @@ def _georef(grid, c0, r0, px_w, px_h):
 
 def _paste_tile(canvas, path, pos):
     with Image.open(path) as tile_im:
-        if tile_im.mode == "RGB":
-            canvas.paste(tile_im, pos)
-        elif tile_im.mode in ("RGBA", "LA") or (tile_im.mode == "P" and "transparency" in tile_im.info):
+        if has_alpha(tile_im):
             rgba = tile_im.convert("RGBA")
-            canvas.paste(rgba, pos, mask=rgba.split()[-1])
+            canvas.paste(rgba, pos, mask=rgba.getchannel("A"))
         else:
-            canvas.paste(tile_im.convert("RGB"), pos)
+            canvas.paste(tile_im if tile_im.mode=="RGB" else tile_im.convert("RGB"), pos)
 
 
 def _load_tile_for_paste(path):
     with Image.open(path) as tile_im:
-        if tile_im.mode == "RGB":
-            return tile_im.copy(), None
-        if tile_im.mode in ("RGBA", "LA") or (tile_im.mode == "P" and "transparency" in tile_im.info):
+        if has_alpha(tile_im):
             rgba = tile_im.convert("RGBA")
-            return rgba, rgba.split()[-1]
+            return rgba, rgba.getchannel("A")
         return tile_im.convert("RGB"), None
 
 
@@ -196,7 +193,8 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                   dst_vrt=None, preview_jpg=None,
                   do_balance=False, do_watermark=False,
                   overlay_dir=None, clip_polygons=None, allow_tiles=None,
-                  progress=None, stage_cb=None, cancel=None, log=print, raw_preview=None):
+                  progress=None, stage_cb=None, cancel=None, log=print, raw_preview=None,
+                  wm_observer=None):
     from . import balance as bal
     from . import geotiff
     from . import regions
@@ -243,11 +241,13 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
         bal_field = bal.compute_field(mean, std, sigma=2.0, strength=0.8, protect=True, log=log)
 
     wm_cfg = None
+    wm_review = {"counts": {}, "samples": []}
     if do_watermark:
         def sample_strip(start, stop):
             first = start // ts
             last = (stop + ts - 1) // ts
-            data, _ = _assemble_rows(out_dir, grid, c0, c1, r0+first, r0+last, allow_tiles=allow_tiles)
+            data, _ = _assemble_rows(out_dir, grid, c0, c1, r0+first, r0+last,
+                                      allow_tiles=allow_tiles, raw=True)
             strip = data[start-first*ts:stop-first*ts]
             if bal_field is not None:
                 strip = bal.apply_strip(strip, bal_field[0], bal_field[1], W, H, start, stop)
@@ -261,21 +261,24 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
         except InterruptedError:
             return {"kind":"cancelled", "size":(W,H)}
         except (ValueError, RuntimeError) as exc:
+            wm_review["skipped"] = str(exc)
             log("[水印] 跳过：%s" % exc)
 
     if stage_cb:
         stage_cb("mosaic", 0, total)
     prev_im = None
-    if preview_jpg:
+    if preview_jpg or raw_preview:
         scale = min(1.0, 1200.0 / max(W, H))
         pw, ph = max(1, int(round(W * scale))), max(1, int(round(H * scale)))
+    if preview_jpg:
         prev_im = Image.new("RGB", (pw, ph), (255, 255, 255))
 
     if raw_preview:
-        original = Image.new("RGB",prev_im.size,"white")
+        original = Image.new("RGB",(pw,ph),"white")
         # Sample a small preview directly from cached source tiles.
         for ri,r in enumerate(range(r0,r1+1)):
-            if cancel is not None and cancel.is_set():raise InterruptedError
+            if cancel is not None and cancel.is_set():
+                return {"kind":"cancelled", "size":(W,H)}
             t,b=round(ri*ph/rows),round((ri+1)*ph/rows)
             if t==b: continue
             for ci,c in enumerate(range(c0,c1+1)):
@@ -284,12 +287,19 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                 if l==right:continue
                 path=_tile_path(out_dir,grid.L,c,r)
                 if path:
-                    with Image.open(path) as im:
-                        im.draft('RGB',(right-l,b-t))
-                        original.paste(im.convert("RGB").resize((right-l,b-t),Image.BILINEAR),(l,t))
+                    try:
+                        with Image.open(path) as im:
+                            im.draft('RGB',(right-l,b-t))
+                            original.paste(on_white(im).resize((right-l,b-t),Image.BILINEAR),(l,t))
+                    except OSError:
+                        continue  # Count unreadable tiles in the full-resolution pass.
+        if px_polys:
+            scaled = [[[(x*pw/W, y*ph/H) for x,y in ring] for ring in poly] for poly in px_polys]
+            original = Image.fromarray(regions.clip_strip(np.array(original), scaled, 0))
+        os.makedirs(os.path.dirname(os.path.abspath(raw_preview)), exist_ok=True)
         original.save(raw_preview,quality=85)
 
-    def _emit_row(tw, ri_abs, arr_row_f32):
+    def _emit_row(tw, ri_abs, arr_row_f32, visible=None):
         u8 = arr_row_f32 if arr_row_f32.dtype == np.uint8 else np.clip(arr_row_f32, 0, 255).astype(np.uint8)
         row_im = Image.fromarray(u8)
         if overlay_dir:
@@ -304,7 +314,11 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                     except Exception:
                         pass
             u8 = np.asarray(row_im, dtype=np.uint8)
-        if px_polys:
+        if visible is not None:
+            u8 = u8.copy()
+            u8[~visible] = 255
+            row_im = Image.fromarray(u8)
+        elif px_polys:
             u8 = regions.clip_strip(u8.copy(), px_polys, ri_abs * ts)
             row_im = Image.fromarray(u8)
         tw.write_strip(u8.tobytes())
@@ -345,7 +359,8 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                     r_end = min(r1+1, r_start+rows_per_band)
                     ri0 = r_start-r0
                     top, bottom = ri0*ts, (r_end-r0)*ts
-                    arr, missed = _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=allow_tiles)
+                    arr, missed = _assemble_rows(out_dir, grid, c0, c1, r_start, r_end,
+                                                 allow_tiles=allow_tiles, raw=True)
                     miss += missed
                     if bal_field is not None:
                         arr = bal.apply_strip(arr, bal_field[0], bal_field[1], W, H, top, bottom)
@@ -358,13 +373,26 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                             parts.append(sample_strip(bottom,hi))
                         arr = np.concatenate(parts, axis=0)
                         del parts
-                    done_wm += wma.restore_strip(arr, lo, wm_cfg, cancel=cancel, count_range=(top,bottom))
-                    out_band = arr[top-lo:bottom-lo]
+                    elif not arr.flags.writeable:
+                        arr = arr.copy()
+                    visible = regions.strip_mask(W,hi-lo,px_polys,lo) if px_polys else None
+                    done_wm += wma.restore_strip(arr, lo, wm_cfg, cancel=cancel,
+                        count_range=(top,bottom), diagnostics=wm_review,
+                        observe=wm_observer, visible=visible)
                     for local_r in range(r_end - r_start):
-                        _emit_row(tw, ri0 + local_r, out_band[local_r * ts:(local_r + 1) * ts])
+                        start = top-lo + local_r*ts
+                        _emit_row(tw, ri0 + local_r, arr[start:start+ts],
+                                  None if visible is None else visible[start:start+ts])
                         done_tiles += cols
                         if progress:
                             progress(done_tiles, total)
+                    del visible, arr
+                if not done_wm and not wm_review["counts"]:
+                    wm_review["skipped"] = "有效范围内没有可核验的字迹"
+                    log("[水印] " + wm_review["skipped"])
+                review = wma.review_message(wm_review)
+                if review:
+                    log(review)
                 log("[水印] 双重核验后校正 %d 处半透明字迹" % done_wm)
     except InterruptedError:
         try:
@@ -380,7 +408,9 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
     if dst_vrt:
         build_vrt(out_dir, info, grid, c0, c1, r0, r1, dst_vrt, allow_tiles=allow_tiles)
 
-    return {"path": dst_tif, "size": (W, H), "missing": miss, "kind": "bigtiff", "tiles": total - miss, "wm_done": done_wm}
+    return {"path": dst_tif, "size": (W, H), "missing": miss, "kind": "bigtiff",
+            "tiles": total - miss, "wm_done": done_wm, "wm_review": wm_review,
+            "balance_skipped": "有效统计块不足 4 个" if do_balance and bal_field is None else ""}
 
 
 def mosaic(out_dir, info, grid, c0, c1, r0, r1, dst, quality=92, progress=None, tif=None, allow_tiles=None):

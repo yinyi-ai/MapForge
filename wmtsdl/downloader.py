@@ -5,6 +5,7 @@ import random
 import re
 import threading
 import time
+from .tile_image import is_blank
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
@@ -68,6 +69,7 @@ class Downloader:
             s.mount("http://", ad)
             s.headers.update({"User-Agent": UA})
             if self.proxy:
+                s.trust_env = False
                 s.proxies = {"http": self.proxy, "https": self.proxy}
             self._local.sess = s
         return s
@@ -188,10 +190,7 @@ class Downloader:
                 if im.size != (expected, expected):
                     raise ValueError('瓦片尺寸不匹配')
                 im.load()
-                if 'A' in im.getbands() and im.getchannel('A').getextrema()[1] == 0:
-                    return True
-                ext = im.convert('RGB').getextrema()
-                return all(lo == hi == 255 for lo, hi in ext) or all(lo == hi == 0 for lo, hi in ext)
+                return is_blank(im)
 
         def work(job):
             col, row = job

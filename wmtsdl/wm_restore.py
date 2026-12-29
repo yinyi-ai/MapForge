@@ -56,30 +56,76 @@ def luma(a):
     return a[...,0]*.299+a[...,1]*.587+a[...,2]*.114
 
 
+def _record_review(diagnostics, reason, location):
+    if diagnostics is None:
+        return
+    counts=diagnostics.setdefault("counts",{})
+    counts[reason]=counts.get(reason,0)+1
+    samples=diagnostics.setdefault("samples",[])
+    if location is not None and len(samples)<8:
+        samples.append((int(location[0]),int(location[1]),reason))
+
+
+REASONS = {
+    "weak_signal": "响应偏弱",
+    "template_mismatch": "模板不匹配",
+    "occluded": "疑似不透明覆盖",
+}
+
+
+def review_message(diagnostics):
+    """Return a short warning for cells whose watermark match was uncertain."""
+    if not diagnostics:
+        return ""
+    counts=diagnostics.get("counts",{})
+    details=["%s %d 处"%(label,counts[key]) for key,label in REASONS.items() if counts.get(key)]
+    if not details:
+        return ""
+    samples=diagnostics.get("samples",[])[:5]
+    positions="；像素位置 %s"%"、".join("(%d,%d)"%(x,y) for x,y,_ in samples) if samples else ""
+    return "[水印] %s，已保留原像素，建议抽查%s"%("，".join(details),positions)
+
+
 @dataclass
 class Model:
     alpha: np.ndarray
     phase: int
     count: int
 
-    def apply(self, rgb, ox=0, oy=0):
+    def apply(self, rgb, ox=0, oy=0, diagnostics=None, location=None):
         """Only change pixels supported by the template and the local image."""
+        outcome=self._correct(rgb,ox,oy)
+        if outcome in REASONS:
+            _record_review(diagnostics,outcome,location)
+        return outcome=="corrected"
+
+    def _correct(self, rgb, ox, oy, visible=None):
+        """Return None for a clipped window without enough template pixels."""
         h,w=rgb.shape[:2]
         alpha=self.alpha[oy:oy+h,ox:ox+w]
-        if min(h,w)<5 or np.count_nonzero(alpha>.055)<10:
-            return False
+        core=alpha>.055
+        if visible is not None:
+            core &= visible
+        if min(h,w)<5 or np.count_nonzero(core)<10:
+            return None
         a=rgb.astype(np.float32)
         y=luma(a)
         base=smooth(y,3)
         # Require the expected high-frequency strokes on this particular tile.
         # Unmarked areas, white voids and wholly covered cells are left alone.
         target=(alpha-smooth(alpha,3))*np.maximum(255-base,0)
+        if visible is not None:
+            target[~visible]=0
         vv=np.sum(target*target)
         if vv<150:
-            return False
+            return "weak_signal"
+        # A clipped white stroke on darker ground has no recoverable colour.
+        # Do not amplify its edges when the rest of the template still fits.
+        if np.mean(y[core]>=254.5)>.20 and np.mean(y>=254.5)<.15:
+            return "occluded"
         strength=float(np.sum(target*(y-base))/vv)
         if strength<.43 or strength>1.85:
-            return False
+            return "template_mismatch"
         strength=np.clip(.6+.4*strength,.82,1.18)
         opacity=alpha*strength
         restored_y=255-(255-y)/(1-opacity)
@@ -89,6 +135,10 @@ class Model:
         chroma_alpha=.25*opacity+.75*smooth(opacity,1)
         restored=restored_y[...,None]+chroma/(1-chroma_alpha[...,None])
         active=(alpha>0)&(y<254.5)&(y>1)
+        if visible is not None:
+            active &= visible
+        if not active.any():
+            return "weak_signal"
         # Damp JPEG ringing only on smooth ground. Edge/texture pixels retain
         # their own observations, including roads crossing the lettering.
         gray=luma(restored)
@@ -99,8 +149,11 @@ class Model:
         color=restored-gray[...,None]
         nearby=np.moveaxis(smooth(np.moveaxis(color,-1,0),2),0,-1)
         restored+=(nearby-color)*mix[...,None]
-        rgb[active]=np.rint(restored[active]).clip(0,255).astype(rgb.dtype)
-        return True
+        corrected=np.rint(restored[active]).clip(0,255).astype(rgb.dtype)
+        if np.array_equal(corrected,rgb[active].astype(np.uint8)):
+            return "weak_signal"
+        rgb[active]=corrected
+        return "corrected"
 
 
 def estimate(samples,thr=None,grow=1,log=print):
@@ -168,8 +221,14 @@ def train(read,W,H,dx=512,dy=1024,drop=8.,thr=None,grow=1,
         tick(j)
         start=int(b)*dy
         a=read(start,start+dy)
-        folded+=fold(tophat(luma(a.astype(np.float32,copy=False))),dx,dy)
+        # Limit float temporaries on wide rasters to a slice of the RGB band.
+        gray=np.empty((dy,W),np.float32)
+        step=max(1,500000//W)
+        for row in range(0,dy,step):
+            gray[row:row+step]=luma(a[row:row+step].astype(np.float32,copy=False))
         del a
+        folded+=fold(tophat(gray),dx,dy)
+        del gray
     folded/=n
     x,y,w,h,_=locate(folded,drop)
     log("[水印] 定位 (%d,%d)，窗口 %d×%d"%(x,y,w,h))
@@ -194,7 +253,8 @@ def train(read,W,H,dx=512,dy=1024,drop=8.,thr=None,grow=1,
     return (x,y,dx,dy,estimate(groups,thr,grow,log)),folded
 
 
-def restore_strip(arr,top,cfg,cancel=None,progress=None,count_range=None):
+def restore_strip(arr,top,cfg,cancel=None,progress=None,count_range=None,diagnostics=None,
+                  observe=None,visible=None):
     """Clip each grid cell to this output strip, including wrapped edge cells."""
     x,y,dx,dy,model=cfg
     H,W=arr.shape[:2]
@@ -210,8 +270,29 @@ def restore_strip(arr,top,cfg,cancel=None,progress=None,count_range=None):
                 raise InterruptedError()
             X=x+i*dx
             q=arr[max(0,Y):min(H,Y+h),max(0,X):min(W,X+w)]
-            if model.apply(q,max(0,-X),max(0,-Y)):
-                count+=int(lo<=max(0,Y+top)<hi)
+            counted=lo<=max(0,Y+top)<hi
+            ox,oy=max(0,-X),max(0,-Y)
+            height,width=q.shape[:2]
+            mask=None
+            if visible is not None:
+                left,start=max(0,X),max(0,Y)
+                mask=visible[start:start+height,left:left+width]
+                if not mask.any():
+                    continue
+            # Empty mosaic tiles are already covered by the tile quality report.
+            if count_range is not None and np.all((q if mask is None else q[mask])==255):
+                continue
+            before=q.astype(np.uint8) if counted and observe is not None else None
+            outcome=model._correct(q,ox,oy,mask)
+            if not counted or outcome is None:
+                continue
+            location=(max(0,X),max(0,Y+top))
+            if outcome=="corrected":
+                count+=1
+            else:
+                _record_review(diagnostics,outcome,location)
+            if observe is not None:
+                observe(location,outcome,before,q,mask)
         if progress:
             progress(j-first+1,last-first+1)
     return count

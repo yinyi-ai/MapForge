@@ -198,6 +198,9 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
 #measureText{color:var(--accent);font-weight:600}
 #qaBox,#notice{padding:9px 12px;background:#fff5e8;border:1px solid #f6dbb9;border-radius:5px;color:#87420a;overflow-wrap:anywhere}
 #qaBox.good{background:#e7f6f2;border-color:#b4ddd2;color:#086954}
+#wmResult{border-top:1px solid currentColor;margin-top:8px;padding-top:8px;line-height:1.7}
+#wmResult button,#qaActions{margin-top:6px}
+#wmPoint{font-size:12px;font-variant-numeric:tabular-nums}
 #jobs{background:white;border:1px solid var(--line);border-radius:6px;padding:9px 12px}
 #jobs summary,details>summary{cursor:pointer;font-weight:600}
 #queueRows{max-height:185px;overflow:auto}.job{display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid var(--line)}
@@ -231,7 +234,7 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
   <div class="left">
     <div class="brand">
       <div class="mark"></div>
-      <div><h1>MapForge</h1><p>多源影像工作台 · 3.3</p></div><button class="mbtn" id="liveTest">福建实测 · 约 3 GB</button><button class="mbtn" id="quit" title="退出所有页面共用的本地服务">退出</button>
+      <div><h1>MapForge</h1><p>多源影像工作台 · 3.5</p></div><button class="mbtn" id="liveTest">福建实测 · 约 3 GB</button><button class="mbtn" id="quit" title="退出所有页面共用的本地服务">退出</button>
     </div>
     <div class="group">
       <div class="gh"><span>服务</span><em id="svcMeta"></em></div>
@@ -258,7 +261,7 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
           <label class="switch"><input type="checkbox" id="overlay"><span class="sw"></span></label>
         </div>
         <div class="field">
-          <label>许可密钥 (tk)</label>
+          <label id="tkLabel">许可密钥 (tk)</label>
           <div class="row">
             <input type="password" id="tk" placeholder="输入许可密钥" spellcheck="false" autocomplete="off">
             <button class="ghost" id="eye" style="height:38px;padding:0 12px;flex:none;width:44px" title="显示/隐藏">◉</button>
@@ -326,7 +329,7 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
           <label class="switch"><input type="checkbox" id="balance"><span class="sw"></span></label>
         </div>
         <div class="sw-row">
-          <div><div class="t">去除水印</div><div class="d">重复半透明字迹 · 保护地物边缘</div></div>
+          <div><div class="t">去除水印</div><div class="d">重复半透明字迹 · 导出后可复核</div></div>
           <button class="mbtn" type="button" id="wmExamples">实测对照</button>
           <label class="switch"><input type="checkbox" id="watermark"><span class="sw"></span></label>
         </div>
@@ -386,12 +389,13 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
 <div id="empty" hidden></div>
       <div class="mapcard" id="mapCard">
         <div class="mapbar">
-          <b id="mapTitle">范围预览与框选（z10）</b>
+          <div><b id="mapTitle">范围预览与框选（z10）</b> <b id="pickedCount"></b></div>
           <div class="maptools">
             <button class="mbtn" id="btnBox" aria-pressed="false">框选范围</button>
             <button class="mbtn" id="poly">多边形</button><button class="mbtn" id="measure">测距</button><button class="mbtn" id="area">测面</button>
 <button class="mbtn" id="btnTile" aria-pressed="false">选瓦片</button>
             <button class="mbtn" id="btnClearTiles" hidden>清除选片</button>
+            <button class="mbtn" id="usePickedLevel" hidden></button>
             <button class="mbtn" id="btnGrid" aria-pressed="false">瓦片网格</button>
             <button class="mbtn" id="btnRefresh">刷新影像</button>
             <button class="mbtn" id="btnFit">定位</button>
@@ -421,7 +425,17 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
 <div class="mapwrap" id="mapWrap"><canvas id="mapCanvas"></canvas><div id="mapNote" hidden></div></div>
 <div id="foot"><span id="coords">移动鼠标查看坐标</span><span id="scale"></span><span id="mapState"></span><span id="badge" class="badge">就绪</span></div>
       </div>
-      <div id="qaBox" hidden><div id="qaSummary"></div><div id="qaActions"><button class="mbtn" id="locate">定位异常</button> <button class="mbtn" id="repair">补片并重新导出</button></div></div>
+      <div id="qaBox" hidden>
+        <div id="qaSummary"></div>
+        <div id="qaActions"><button class="mbtn" id="locate">定位异常瓦片</button> <button class="mbtn" id="repair">补片并重新导出</button></div>
+        <div id="wmResult" hidden>
+          <b id="wmSummary"></b><div id="wmDetail"></div>
+          <button class="mbtn" id="wmGallery">查看局部对照</button>
+          <button class="mbtn" id="wmLocate">定位抽查点</button>
+          <button class="mbtn" id="wmClear" hidden>清除标记</button>
+          <div id="wmPoint" aria-live="polite"></div>
+        </div>
+      </div>
 <details id="jobs"><summary id="jobCount">任务队列与历史</summary><div id="queueRows"></div><button class="mbtn" id="hold">暂停队列</button> <button class="mbtn" id="clearJobs">清除记录</button></details>
 <div class="pcard" id="pcard" hidden>
         <div class="ptop">
@@ -524,7 +538,7 @@ async function boot(){
     setHint('加载服务列表失败：' + (d?.error || '请刷新重试'), true);
     return;
   }
-  S.providers = d.providers; S.gdal=d.gdal; $('target').disabled=!d.gdal; setTarget();
+  S.providers = d.providers; S.hasDemo=d.has_demo; S.gdal=d.gdal; $('target').disabled=!d.gdal; setTarget();
   S.tkSaved = d.tk || {};
   $('outDir').value = d.default_out || '';
   const sel = $('provider'); sel.innerHTML = '';
@@ -557,6 +571,10 @@ function setKind(k){
   $('layerField').hidden = true;
   [...$('kindSeg').children].forEach(b=>b.setAttribute('aria-selected', String(b.dataset.kind===k)));
   $('dsField').hidden = k==='custom';
+  $('provider').closest('.field').hidden=k==='custom';
+  $('tkLabel').textContent=k==='custom'?'许可密钥（可选）':'许可密钥 (tk)';
+  $('remember').closest('.sw-row').hidden=k==='custom'||!S.provider?.tk_param;
+  $('tk').closest('.field').hidden=k!=='custom'&&!S.provider?.tk_param;
   $('urlField').hidden = k!=='custom';
   if (k==='custom'){
     S.dataset = null; S.hasOverlay = false; $('overlayRow').hidden = true; $('dsUrlHint').textContent = '';
@@ -591,7 +609,8 @@ function setKind(k){
 }
 let probeTimer = null;
 function scheduleProbe(){ invalidate(); refreshMapTiles(); clearTimeout(probeTimer); probeTimer = setTimeout(probe, 550); }
-async function probe(){
+async function probe(saved=null){
+  clearTimeout(probeTimer);
   invalidate(); const seq=++probeSeq;
   const body = {
     provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '',
@@ -609,7 +628,17 @@ async function probe(){
   const lvs = r.levels || [];
   $('svcMeta').textContent = lvs.length ? ('L' + lvs[0].l + '–' + lvs[lvs.length-1].l) : '';
   $('crsMeta').textContent = r.crs || '';
-  renderCustomLayers(r); renderLevels(r); renderTimes(r); estimate(); refreshMapTiles();
+  if(saved) S.level=saved.level;
+  renderCustomLayers(r); renderLevels(r); renderTimes(r);
+  if(saved){
+    if(S.allTimes.includes(saved.time)) $('time').value=saved.time;
+    $('timeline').value=$('time').selectedIndex;
+    for(const i of $('timesList').querySelectorAll('input')) i.checked=saved.checked.has(i.value);
+    if(S.level!==saved.level || (saved.time && saved.time!==$('time').value) ||
+       [...saved.checked].some(t=>!S.allTimes.includes(t)))
+      note('切换代理后部分层级或时相不可用，请核对下载设置。');
+  }
+  estimate(); refreshMapTiles();
 }
 function renderCustomLayers(r){
   const f = $('layerField'), sel = $('customLayer'), layers = r.layers || [];
@@ -677,19 +706,27 @@ async function probeTimes(){
   const bbox = readBBox(); if (!bbox || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) return;
   const seq = ++S.timeSeq, hint = $('timeHint');
   hint.textContent = '正在筛查当前范围实际有影像的期次…'; hint.classList.remove('warn');
-  const r = await post('/api/probe_times', {
-    provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '',
-    tk: $('tk').value.trim(), custom_url: S.kind==='custom'? $('customUrl').value.trim() : '', level: S.level, bbox
-  });
+  const r = await post('/api/probe_times', {...source(),level:S.level,bbox});
   if (seq !== S.timeSeq) return;
   if (r.error){ hint.textContent = r.error; hint.classList.add('warn'); return; }
   if (!r.probed){ hint.textContent = '填入密钥后将自动筛查当前范围可用期次（共 ' + S.allTimes.length + ' 期）'; return; }
   const avail = r.available || [];
-  if (avail.length){ fillTimeSelect(avail, true); hint.textContent = '当前范围抽样可用 ' + avail.length + ' 期（服务共 ' + (r.total || S.allTimes.length) + ' 期）'; hint.classList.remove('warn'); }
+  if (avail.length){
+    const lost=[$('time').value,...[...$('timesList').querySelectorAll(':checked')].map(i=>i.value)]
+      .some(t=>t&&!avail.includes(t));
+    fillTimeSelect(avail, true);
+    hint.textContent = '当前范围抽样可用 ' + avail.length + ' 期（服务共 ' + (r.total || S.allTimes.length) + ' 期）'
+      + (lost?'，部分原选时相已移除，请核对。':'');
+    hint.classList.toggle('warn',lost);
+  }
   else { fillTimeSelect(S.allTimes, false); hint.textContent = '当前范围在各期次均未检测到有效瓦片（保留全部列表供参考）'; hint.classList.add('warn'); }
 }
 let estTimer=null;
-function scheduleEstimate(){ S.pin=false; estimateSeq++; S.ready=false; buttons(); clearTimeout(estTimer); estTimer=setTimeout(()=>{ estimate(); scheduleProbeTimes(); },400); }
+function resetPickedEstimate(){
+  $('pickedCount').textContent='';
+  $('usePickedLevel').hidden=true;
+}
+function scheduleEstimate(){ resetPickedEstimate(); S.pin=false; estimateSeq++; S.ready=false; buttons(); clearTimeout(estTimer); estTimer=setTimeout(()=>{ estimate(); scheduleProbeTimes(); },400); }
 function readBBox(){
   const v = ['w','s','e','n'].map(id=>parseFloat($(id).value));
   return v.some(isNaN)? null : v;
@@ -703,16 +740,36 @@ async function estimate(){
     custom_url: S.kind==='custom'? $('customUrl').value.trim() : '',
     level: S.level, min_level: parseInt($('minLevel')?.value||S.level,10),
     format: $('fmtSeg').querySelector('[aria-selected=true]').dataset.fmt,
+    balance:$('balance').checked,watermark:$('watermark').checked,
     proxy: $('proxy')?.value.trim() || '', bbox, clip: $('clipPoly').checked, polygons: S.polygons, picked_tiles: S.pickedTiles
   };
   if(!S.level||!S.usable.includes(S.level)) return;
+  if(features.length && $('perFeature').checked){
+    body.parts=features.map(({bbox,polygons})=>({bbox,polygons}));
+    body.polygons=[];body.picked_tiles=[];body.clip=true;
+  }
   const r = await post('/api/estimate', body); if(seq!==estimateSeq)return;
-  if (r.error){ $('stats').hidden = true; setHint(r.error, true); return; }
+  if (r.error){ $('stats').hidden = $('warnBox').hidden = true; setHint(r.error, true); return; }
   $('stats').hidden = false;
   $('stTiles').textContent = r.tiles.toLocaleString();
+  $('stSize').previousElementSibling.textContent=body.parts?'最大地块成图':'成图';
   $('stSize').innerHTML = r.w + '<em>×</em>' + r.h;
   $('stRes').innerHTML = fmtRes(r.res_m);
-  S.tiles = r.tiles; S.ready=true; buttons();
+  S.tiles = r.tiles; S.ready=!r.warning; buttons();
+  resetPickedEstimate();
+  if(body.picked_tiles.length){
+    const zooms=[...new Set(body.picked_tiles.map(([z])=>z))];
+    $('pickedCount').textContent=' · 选片 '+zooms.map(z=>'z'+z).join('、')+' → 导出 L'+S.level+' 共 '+r.tiles.toLocaleString()+' 张';
+    const z=zooms[0], btn=$('usePickedLevel');
+    if(zooms.length===1 && z!==S.level && S.usable.includes(z)){
+      btn.hidden=false; btn.textContent='按选片层级 L'+z+' 导出';
+      btn.onclick=()=>{ S.level=z; paintLevels(); scheduleEstimate(); };
+    }
+  }
+  if(r.warning){
+    $('warnBox').hidden=false;$('warnBox').textContent=r.warning;
+    setHint('请调整范围或导出设置后再加入队列',true);return;
+  }
   const msgs = [];
   if (r.large_stream && body.format !== 'mbtiles' && r.tiles > 8000)
     msgs.push('超大幅面（' + r.w + '×' + r.h + '，共 ' + r.tiles.toLocaleString() + ' 张瓦片），将流式导出 BigTIFF，可适当降级或缩范围');
@@ -742,16 +799,21 @@ $('fmtSeg').onclick = e => {
   [...$('fmtSeg').children].forEach(x=>x.setAttribute('aria-selected', String(x===b)));
   const isMb = b.dataset.fmt === 'mbtiles';
   $('mbtilesRow').hidden = !isMb;
-  syncMode(); setTarget();
+  syncMode(true); setTarget();
   scheduleEstimate();
 };
 $('minLevel')?.addEventListener('change', scheduleEstimate);
 ['w','s','e','n'].forEach(id=>$(id).addEventListener('input', ()=>{ clearPickedTiles(); S.polygons=[]; $('clipPoly').checked=false; $('clipPoly').disabled=true; scheduleEstimate(); drawMap(); }));
 $('clipPoly').addEventListener('change', estimate);
+$('perFeature').addEventListener('change', scheduleEstimate);
 $('wmExamples').onclick=()=>window.open('/api/watermark-demo?t='+encodeURIComponent(TOKEN),'_blank','noopener,noreferrer');
 $('watermark').addEventListener('change', scheduleEstimate);
+$('balance').addEventListener('change', scheduleEstimate);
+function regionQuery(params){
+  return post('/api/regions',{...params,proxy:$('proxy').value.trim()});
+}
 async function loadProvinces(){
-  const r = await get('/api/regions?adcode=100000&t=' + encodeURIComponent(TOKEN));
+  const r = await regionQuery({adcode:'100000'});
   if (r.ok) S.allProvinces = r.items || [];
 }
 async function syncRegionScope(isInit){
@@ -767,7 +829,7 @@ async function syncRegionScope(isInit){
       city.innerHTML = '<option value="">地市…</option>'; city.disabled = true;
       cty.innerHTML = '<option value="">区县…</option>'; cty.disabled = true;
 
-      const rc = await get('/api/regions?adcode=' + encodeURIComponent(scopeAd) + '&t=' + encodeURIComponent(TOKEN));
+      const rc = await regionQuery({adcode:scopeAd});
       if (rc.ok && (rc.items||[]).length){
         city.innerHTML = '<option value="">全省范围…</option>';
         rc.items.forEach(it=>{ const co=el('option',null,it.name); co.value=it.adcode; co.dataset.cn=it.children_num; city.appendChild(co); });
@@ -785,7 +847,7 @@ async function syncRegionScope(isInit){
 async function applyRegion(adcode, label){
   if (!adcode) return;
   setHint('读取 ' + label + ' 边界…');
-  const r = await get('/api/regions?bound=' + encodeURIComponent(adcode) + '&t=' + encodeURIComponent(TOKEN));
+  const r = await regionQuery({bound:adcode});
   if (!r.ok){ setHint(r.error || '边界获取失败', true); return; }
   const b = r.bbox;
   clearPickedTiles(); $('w').value=b[0].toFixed(6); $('s').value=b[1].toFixed(6); $('e').value=b[2].toFixed(6); $('n').value=b[3].toFixed(6);
@@ -801,7 +863,7 @@ $('regProv').onchange = async () => {
   cty.innerHTML = '<option value="">区县…</option>'; cty.disabled = true;
   if (!ad) return;
   await applyRegion(ad, pname);
-  const r = await get('/api/regions?adcode=' + encodeURIComponent(ad) + '&t=' + encodeURIComponent(TOKEN));
+  const r = await regionQuery({adcode:ad});
   if (r.ok && (r.items||[]).length){
     city.innerHTML = '<option value="">全省范围…</option>';
     r.items.forEach(it=>{ const o=el('option',null,it.name); o.value=it.adcode; o.dataset.cn=it.children_num; city.appendChild(o); });
@@ -815,7 +877,7 @@ $('regCity').onchange = async () => {
   await applyRegion(ad, pname + ' · ' + cname);
   const cn = parseInt($('regCity').selectedOptions[0]?.dataset.cn || '0', 10);
   if (cn === 0) return;
-  const r = await get('/api/regions?adcode=' + encodeURIComponent(ad) + '&t=' + encodeURIComponent(TOKEN));
+  const r = await regionQuery({adcode:ad});
   if (r.ok && (r.items||[]).length){
     cty.innerHTML = '<option value="">全市范围…</option>';
     r.items.forEach(it=>{ const o=el('option',null,it.name); o.value=it.adcode; cty.appendChild(o); });
@@ -831,7 +893,7 @@ $('regSearchBtn').onclick = async () => {
   const q = $('regSearch').value.trim(); if (!q) return;
   setHint('查找行政区「' + q + '」…');
   const sc = S.provider?.scope_adcode || '';
-  const r = await post('/api/search',{q,scope_adcode:sc,tk:S.provider.id==='tdt_national'&&S.kind!=='custom'?$('tk').value.trim():''});
+  const r = await post('/api/search',{q,scope_adcode:sc,proxy:$('proxy').value.trim(),tk:S.provider.id==='tdt_national'&&S.kind!=='custom'?$('tk').value.trim():''});
   if (!r.ok){ setHint(r.error || '查找失败', true); return; }
   clearPickedTiles(); const b = r.bbox;
   $('w').value=b[0].toFixed(6); $('s').value=b[1].toFixed(6); $('e').value=b[2].toFixed(6); $('n').value=b[3].toFixed(6);
@@ -845,12 +907,16 @@ const M = {lon:118.31, lat:24.655, z:10, boxMode:false, tileMode:false, showGrid
 function clearPickedTiles(){clearBatch();
   if(!M.picked.size && !S.pickedTiles.length) return;
   M.picked.clear(); S.pickedTiles=[];
+  resetPickedEstimate();
   const btn=$('btnClearTiles'); if(btn) btn.hidden=true;
 }
 function syncPickedToBBox(){
   const btn=$('btnClearTiles');
   if(!M.picked.size){
-    S.pickedTiles=[]; if(btn) btn.hidden=true; return;
+    S.pickedTiles=[]; if(btn) btn.hidden=true;
+    ['w','s','e','n'].forEach(id=>$(id).value='');
+    $('stats').hidden=true;$('warnBox').hidden=true;
+    setHint('请重新选择瓦片或输入范围');scheduleEstimate();return;
   }
   if(btn){ btn.hidden=false; btn.textContent='清除选片('+M.picked.size+')'; }
   let minW=180, maxE=-180, minS=90, maxN=-90;
@@ -863,8 +929,8 @@ function syncPickedToBBox(){
   clearBatch(); S.pickedTiles = pts; S.polygons=[]; $('clipPoly').checked=false; $('clipPoly').disabled=true;
   $('w').value=minW.toFixed(6); $('e').value=maxE.toFixed(6);
   $('s').value=minS.toFixed(6); $('n').value=maxN.toFixed(6);
-  setHint('已基于瓦片选择 ' + pts.length + ' 块瓦片（仅下载选中瓦片）');
-  estimate(); scheduleProbeTimes();
+  setHint('已选 ' + pts.length + ' 块范围，正在按导出层级计算瓦片数…');
+  scheduleEstimate();
 }
 function refreshMapTiles(){ M.gen++; M.tiles.clear(); M.okCount=0; M.errCount=0; updateMapTip(); drawMap(); }
 
@@ -938,7 +1004,7 @@ function initMap(){
   const setModes=(box, tile)=>{ endTool(); M.boxMode=box; M.tileMode=tile; $('btnBox').setAttribute('aria-pressed',String(box)); $('btnTile').setAttribute('aria-pressed',String(tile)); wrap.classList.toggle('drawing', box||tile); if(!tile) M.hover=null; drawMap(); };
   $('btnBox').onclick=()=>setModes(!M.boxMode, false);
   $('btnTile').onclick=()=>setModes(false, !M.tileMode);
-  $('btnClearTiles').onclick=()=>{ clearPickedTiles(); drawMap(); estimate(); };
+  $('btnClearTiles').onclick=()=>{ clearPickedTiles(); syncPickedToBBox(); drawMap(); };
   const tileAt=(mx, my)=>{
     const z=Math.max(2,Math.min(18,Math.round(M.z))), n=Math.pow(2,z);
     const x0=lon2px(M.lon,z)-cv.width/2, y0=lat2py(M.lat,z)-cv.height/2;
@@ -950,7 +1016,13 @@ function initMap(){
   $('btnFit').onclick=fitMapToBBox;
   $('time').addEventListener('change',()=>{$('timeline').value=$('time').selectedIndex;refreshMapTiles()});
   $('overlay').addEventListener('change', refreshMapTiles);
-  $('proxy')?.addEventListener('change', refreshMapTiles);
+  $('proxy')?.addEventListener('change', ()=>{
+    if(fixed)fixed.proxy=$('proxy').value.trim();
+    const saved=S.info ? {level:S.level,time:$('time').value,
+      checked:new Set([...$('timesList').querySelectorAll(':checked')].map(i=>i.value))} : null;
+    probe(saved); refreshMapTiles();
+    if(!S.allProvinces.length)loadProvinces().then(()=>syncRegionScope(false));
+  });
   $('tk').addEventListener('change', refreshMapTiles);
   $('btnZIn').onclick=()=>{ M.z=Math.min(18,M.z+1); drawMap(); };
   $('btnZOut').onclick=()=>{ M.z=Math.max(2,M.z-1); drawMap(); };
@@ -1020,21 +1092,27 @@ function buttons(){
   $('pause').textContent=paused?'继续':'暂停';
 }
 function invalidate(){
+  resetPickedEstimate();
   probeSeq++;estimateSeq++;S.timeSeq++;S.info=null;S.level=0;S.usable=[];S.allTimes=[];S.ready=false;
   $('timeField').hidden=true;$('time').replaceChildren();$('timesList').replaceChildren();
   $('stats').hidden=true;$('warnBox').hidden=true;$('levelMeta').textContent='';$('crsMeta').textContent='';
   note('');buttons();
 }
-function syncMode(){
+function syncMode(keepOptions=false){
   $("clipPoly").closest(".sw-row").querySelector(".d").textContent=format()==="mbtiles"?"按边界筛选整张瓦片，不裁切瓦片内部":"包含边缘瓦片，成图时边界外留白";
   const raw=$('mode').value==='raw',mb=format()==='mbtiles';
   $('mode').disabled=mb;
   $('balance').disabled=$('watermark').disabled=raw||mb;
-  $('balance').checked=!raw&&!mb&&S.kind==='image';
-  $('watermark').checked=false;$('overlay').checked=false;$('overlay').disabled=raw&&!mb;
+  if(!keepOptions||raw||mb||S.wasMb){
+    $('balance').checked=!raw&&!mb&&S.kind==='image';
+    $('watermark').checked=false;
+  }
+  $('overlay').disabled=raw&&!mb;
+  if(!keepOptions||$('overlay').disabled)$('overlay').checked=false;
+  S.wasMb=mb;
   $('crsRow').hidden=format()!=='tiff';
 }
-$('mode').onchange=()=>{syncMode();refreshMapTiles()};
+$('mode').onchange=()=>{syncMode();refreshMapTiles();scheduleEstimate()};
 function setTarget(){
   const k=$('target').value,i=$('crsValue');
   i.hidden=!['g3','g6','cm','epsg'].includes(k);
@@ -1114,7 +1192,7 @@ function jobConfigs(){
   if($('changeOut').checked&&times.length<2)throw Error('请至少勾选两个时相，或取消输出相邻期建筑增减图');
   if($('changeOut').checked&&times.length>1&&(base.target||base.format!=='tiff'))throw Error('差异图需选用源坐标 GeoTIFF');
   parts.forEach((f,i)=>{
-    const tag=multi?'_'+(f.attributes[$('attr').value]??f.stem):'';
+    const tag=multi?'_'+String(f.attributes[$('attr').value]??f.stem):'';
     times.forEach((t,j)=>{
       let job={...base,time:t,name:name.slice(0,35)+tag.slice(0,24)+(multi?'_'+(i+1):'')+(t?'_'+t.replace(/[^\d]/g,'').slice(0,16):'')};
       if(multi)Object.assign(job,{bbox:f.bbox,polygons:f.polygons,clip:true,picked_tiles:[]});
@@ -1175,7 +1253,7 @@ async function pump(){
   S.prevStage='';active=queue.splice(i,1)[0];S.running=true;paused=false;S.since=0;S.skipped=[];
   if(!active.balance)S.skipped.push('balance');
   if(!active.watermark)S.skipped.push('watermark');
-  $('qaBox').hidden=$('doneCard').hidden=true;issues=[];issueIndex=0;buttons();renderQueue();
+  $('qaBox').hidden=$('doneCard').hidden=true;issues=[];issueIndex=0;wmMarker=null;buttons();renderQueue();
   $('pcard').hidden=$('logbox').hidden=false;$('mapCard').classList.add('compact');$('logs').replaceChildren();
   $('barFill').style.background='var(--accent)';$('barFill').style.width='0%';$('pct').textContent='0%';$('pmeta').textContent=active.name;
   paintSteps('prepare');note('');drawMap();
@@ -1184,8 +1262,41 @@ async function pump(){
   poll();
 }
 setInterval(pump,1500);
+let wmMarker=null;
+function showWatermark(st){
+  const wm=st.meta?.wm_review;
+  $('wmResult').hidden=!wm;
+  wmMarker=null;
+  if(!wm)return;
+  $('wmSummary').textContent=wm.skipped?'水印校正已跳过':
+    '水印核验 '+wm.checked+' 处　已校正 '+wm.corrected+' 处　待复核 '+wm.pending+' 处';
+  const labels={weak_signal:'响应偏弱',template_mismatch:'模板不匹配',occluded:'疑似不透明覆盖'};
+  const reasons=Object.entries(wm.counts).map(([k,v])=>(labels[k]||k)+' '+v+' 处').join('，');
+  $('wmDetail').textContent=wm.skipped|| (wm.pending?reasons+'。这些区域未校正，完整位置见水印待复核.csv。':'');
+  $('wmGallery').hidden=!wm.gallery||!st.meta.wm_stamp;
+  $('wmGallery').onclick=()=>window.open('/api/watermark-review?id='+encodeURIComponent(st.meta.wm_stamp)+'&t='+encodeURIComponent(TOKEN),'_blank','noopener,noreferrer');
+  const points=wm.locations||[];
+  let index=0;
+  $('wmLocate').hidden=!points.length;
+  $('wmClear').hidden=true;
+  $('wmPoint').textContent='';
+  $('wmLocate').textContent='定位抽查点';
+  $('wmLocate').onclick=()=>{
+    wmMarker=points[index];
+    M.lon=wmMarker.lon;M.lat=wmMarker.lat;M.z=Math.min(18,st.meta.level+1);
+    $('wmPoint').textContent='抽查 '+(index+1)+' / '+points.length+' · '+wmMarker.reason+' · X '+wmMarker.x+'　Y '+wmMarker.y+' · 中心 '+wmMarker.lon+'°, '+wmMarker.lat+'°';
+    index=(index+1)%points.length;
+    if(points.length>1)$('wmLocate').textContent='下一抽查点';
+    $('wmClear').hidden=false;drawMap();
+  };
+  $('wmClear').onclick=()=>{wmMarker=null;$('wmClear').hidden=true;$('wmPoint').textContent='';drawMap()};
+}
 function finish(st){
-  const qa=st.meta?.quality,review=qa&&(qa.missing||qa.blank||qa.overlay_missing);
+  const qa=st.meta?.quality,tilesNeedReview=qa&&(qa.missing||qa.blank||qa.overlay_missing);
+  const wm=st.meta?.wm_review, balanceSkip=st.meta?.balance_skipped;
+  const review=!!(tilesNeedReview||wm?.pending||wm?.skipped||balanceSkip);
+  if(balanceSkip) S.skipped.push('balance');
+  if(wm?.skipped) S.skipped.push('watermark');
   let status=st.error?'失败':st.cancelled?'已停止':review?'待复核':'已完成';
   if(active){
     historyList.unshift({name:active.name,status,out:st.out,job:active});
@@ -1200,18 +1311,18 @@ function finish(st){
   if(qa){
     $('qaBox').hidden=false;$('qaBox').classList.toggle('good',!review);
     $('qaSummary').textContent='底图有效率 '+qa.coverage+'%　有效 '+qa.valid+' / '+qa.total+'　缺失 '+qa.missing+'　疑似空白 '+qa.blank+'　注记缺失 '+qa.overlay_missing;
-    if(st.meta.wm_done!==undefined){
-      $('qaSummary').textContent+=st.meta.wm_done?'　已校正 '+st.meta.wm_done+' 处半透明字迹':'　未确认可靠字迹，未执行校正';
-    }
+    if(balanceSkip) $('qaSummary').textContent+='　匀色已跳过，'+balanceSkip;
+    showWatermark(st);
     if(st.meta.change){
       const n=st.meta.change.objects;
       $('qaSummary').textContent+='　疑似新增 '+n.roof_gain+' 处　消亡 '+n.roof_loss+' 处';
     }
-    issues=st.meta.issues||[];$('qaActions').hidden=!review;$('repair').disabled=!lastJob;
+    issues=st.meta.issues||[];$('qaActions').hidden=!tilesNeedReview;$('repair').disabled=!lastJob;
     drawMap();
   }
   if(st.out&&!st.cancelled){
     $('doneCard').hidden=false;$('doneTitle').textContent=status;$('donePath').textContent=st.out;
+    $('doneCard').querySelector('.dot-ok').style.background=st.error?'var(--err)':review?'var(--warn)':'var(--ok)';
     $('previewWrap').hidden=!st.preview;
     $('togglePreview').hidden=!st.meta?.compare;
     let raw=false;
@@ -1234,7 +1345,7 @@ async function poll(){
   S.since=st.n||0;
   const logs=$('logs');for(const t of st.logs||[])logs.append(el('div',null,t));logs.scrollTop=logs.scrollHeight;
   paused=st.paused;buttons();paintSteps(st.stage);
-  if(st.meta?.tiles){$('stats').hidden=false;$('stTiles').textContent=st.meta.tiles.toLocaleString();$('stSize').textContent=st.meta.w+' × '+st.meta.h;$('stRes').textContent=fmtRes(st.meta.res_m)}
+  if(st.meta?.tiles){$('stats').hidden=false;$('stTiles').textContent=st.meta.tiles.toLocaleString();$('stSize').previousElementSibling.textContent='成图';$('stSize').textContent=st.meta.w+' × '+st.meta.h;$('stRes').textContent=fmtRes(st.meta.res_m)}
   const stage=({prepare:'准备',download:'下载',balance:'匀色',watermark:'处理',mosaic:'拼接',export:'导出'})[st.stage]||'处理中';
   $('badge').textContent=paused?'已暂停':stage;
   const p=st.total?Math.min(100,Math.round(st.cur/st.total*100)):0;
@@ -1263,6 +1374,12 @@ function updateMapTip(){
  const ready=!!M.okCount,fail=M.errCount>0;
  $('mapNote').hidden=ready;
  $('mapNote').textContent=!S.provider?'读取图源…':(!S.info&&!$('tk').value&&S.kind!=='custom'&&S.provider.tk_param)?'填写许可密钥后预览，或选择免密钥图源':fail?'当前图层暂无可用预览，请核对图源、范围和网络':S.info?'正在加载地图…':'等待图源连接';
+ if(!ready && S.hasDemo && !S.info && S.kind!=='custom' && !$('tk').value && S.provider?.tk_param){
+   const demo=el('button','mbtn','试用福州双期标注演示');
+   demo.style.cssText='display:block;margin:8px auto 0;pointer-events:auto;color:var(--accent)';
+   demo.onclick=()=>$('labelOpen').click();
+   $('mapNote').append(demo);
+ }
  $('mapState').textContent=fail?'预览失败 '+M.errCount+' 张':ready?'预览 L'+M.z:'';
 }
 function selectCompare(mode){
@@ -1468,6 +1585,12 @@ function drawExtras(ctx,z,x0,y0){
  for(const issue of issues){
    const [w,s,e,n]=issue.bbox,rect=[lon2px(w,z)-x0,lat2py(n,z)-y0,lon2px(e,z)-lon2px(w,z),lat2py(s,z)-lat2py(n,z)];
    ctx.fillRect(...rect);ctx.strokeRect(...rect);
+ }
+ if(wmMarker){
+   const px=lon2px(wmMarker.lon,z)-x0,py=lat2py(wmMarker.lat,z)-y0;
+   ctx.save();ctx.beginPath();ctx.arc(px,py,12,0,Math.PI*2);
+   ctx.strokeStyle='white';ctx.lineWidth=6;ctx.stroke();
+   ctx.strokeStyle='#d45705';ctx.lineWidth=3;ctx.stroke();ctx.restore();
  }
  if(points.length){
    ctx.beginPath();points.forEach(([x,y])=>ctx.lineTo(lon2px(x,z)-x0,lat2py(y,z)-y0));

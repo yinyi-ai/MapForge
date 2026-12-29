@@ -48,7 +48,7 @@ def build_mbtiles(out_dir, info, level_ranges, dst_path, name="MapForge",
                 if ov_p:
                     try:
                         with Image.open(p) as base_im:
-                            im = base_im.convert("RGB")
+                            im = mos.on_white(base_im)
                             mos._paste_tile(im, ov_p, (0, 0))
                             buf = io.BytesIO()
                             if fmt_detected == "png":

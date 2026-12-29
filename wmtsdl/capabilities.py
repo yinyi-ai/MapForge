@@ -112,7 +112,7 @@ def make_xyz_info(url, min_l=1, max_l=18, fmt="png", title="XYZ 切片"):
 
 def fetch_capabilities(url, layer="", tk=None, tk_param="tk", timeout=30, use_cache=True, refresh=False, proxy=None):
     """获取并解析能力文档。返回 ServiceInfo。"""
-    cp = _cache_path(url, layer)
+    cp = _cache_path(url, (layer or "") + "|proxy=" + proxy if proxy else layer)
     if use_cache and not refresh and os.path.exists(cp):
         try:
             if time.time() - os.path.getmtime(cp) < CACHE_TTL:
