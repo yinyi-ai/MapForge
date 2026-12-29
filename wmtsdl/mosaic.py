@@ -200,7 +200,7 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
     from . import balance as bal
     from . import geotiff
     from . import regions
-    from . import watermark_auto as wma
+    from . import wm_restore as wma
 
     ts = grid.ts
     cols = c1 - c0 + 1
@@ -244,71 +244,24 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
 
     wm_cfg = None
     if do_watermark:
-        if stage_cb:
-            stage_cb("watermark", 0, 0)
-        try:
-            dx, dy = 512, 1024
-            n_bands = H // dy
-            Wc = (W // dx) * dx
-            if n_bands == 0 or Wc == 0:
-                raise ValueError("图像小于一个水印周期 (%dx%d)" % (dx, dy))
-            cells_per_band = W // dx
-            if n_bands <= 12:
-                sample_bands = list(range(n_bands))
-            else:
-                need_b = min(n_bands, max(10, (24 + cells_per_band - 1) // max(1, cells_per_band)))
-                step_b = max(1, n_bands // need_b)
-                sample_bands = list(range(0, n_bands, step_b))[:need_b]
-            log("[水印] 流式抽样 %d/%d 个条带检测水印…" % (len(sample_bands), n_bands))
-            fold_acc = np.zeros((dy, dx), dtype=np.float32)
-            for idx_b, b in enumerate(sample_bands, 1):
-                if cancel is not None and cancel.is_set():
-                    return {"kind": "cancelled", "size": (W, H)}
-                y0_b = b * dy
-                ra = r0 + y0_b // ts
-                rb = min(r1 + 1, r0 + (y0_b + dy + ts - 1) // ts)
-                arr_b, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb, allow_tiles=allow_tiles)
-                sy0 = y0_b - (ra - r0) * ts
-                arr_b = arr_b[sy0:sy0 + dy]
-                if bal_field is not None:
-                    arr_b = bal.apply_strip(arr_b, bal_field[0], bal_field[1], W, H, y0_b, y0_b + dy)
-                th_b = wma.tophat(_luma(arr_b))
-                fold_acc += th_b[:, :Wc].reshape(dy, Wc // dx, dx).mean(axis=1)
-                if stage_cb:
-                    stage_cb("watermark", idx_b, len(sample_bands) * 2)
-            fd = fold_acc / len(sample_bands)
-            x, y, w, h, loc_info = wma.locate(fd, drop=8.0)
-            log("[水印] 自动定位 (%d,%d) 尺寸 %dx%d，热像素 %d" % (x, y, w, h, loc_info[2]))
+        def sample_strip(start, stop):
+            first = start // ts
+            last = (stop + ts - 1) // ts
+            data, _ = _assemble_rows(out_dir, grid, c0, c1, r0+first, r0+last, allow_tiles=allow_tiles)
+            strip = data[start-first*ts:stop-first*ts]
+            if bal_field is not None:
+                strip = bal.apply_strip(strip, bal_field[0], bal_field[1], W, H, start, stop)
+            return strip
 
-            acc = [np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)]
-            cnt = [0, 0]
-            for idx_b, b in enumerate(sample_bands, 1):
-                if cancel is not None and cancel.is_set():
-                    return {"kind": "cancelled", "size": (W, H)}
-                Y = b * dy + y
-                sy0_img, sy1_img = max(0, Y - 4), min(H, Y + h + 4)
-                ra = r0 + sy0_img // ts
-                rb = min(r1 + 1, r0 + (sy1_img + ts - 1) // ts)
-                arr_s, _ = _assemble_rows(out_dir, grid, c0, c1, ra, rb, allow_tiles=allow_tiles)
-                off_s = sy0_img - (ra - r0) * ts
-                arr_s = arr_s[off_s:off_s + (sy1_img - sy0_img)]
-                if bal_field is not None:
-                    arr_s = bal.apply_strip(arr_s, bal_field[0], bal_field[1], W, H, sy0_img, sy1_img)
-                th_s = wma.tophat(_luma(arr_s))
-                th_box = th_s[Y - sy0_img:Y - sy0_img + h]
-                k = 0
-                while x + k * dx + w <= W:
-                    p_idx = (k + b) % 2
-                    acc[p_idx] += th_box[:, x + k * dx:x + k * dx + w]
-                    cnt[p_idx] += 1
-                    k += 1
-                if stage_cb:
-                    stage_cb("watermark", len(sample_bands) + idx_b, len(sample_bands) * 2)
-            parity, wm_mask = wma.select_parity_and_mask(acc[0], cnt[0], acc[1], cnt[1], w, h, log=log)
-            wm_cfg = (x, y, w, h, dx, dy, parity, wm_mask)
-        except Exception as e:
-            log("[水印] 跳过：%s" % e)
-            wm_cfg = None
+        def detection_step(i, n):
+            if stage_cb:
+                stage_cb("watermark", i, n)
+        try:
+            wm_cfg, _ = wma.train(sample_strip, W, H, log=log, cancel=cancel, progress=detection_step)
+        except InterruptedError:
+            return {"kind":"cancelled", "size":(W,H)}
+        except (ValueError, RuntimeError) as exc:
+            log("[水印] 跳过：%s" % exc)
 
     if stage_cb:
         stage_cb("mosaic", 0, total)
@@ -381,45 +334,38 @@ def mosaic_stream(out_dir, info, grid, c0, c1, r0, r1, dst_tif,
                     if progress:
                         progress(done_tiles, total)
             else:
-                x, y, w, h, dx, dy, parity, wm_mask = wm_cfg
+                _, y, dx, dy, model = wm_cfg
                 rows_per_band = max(1, dy // ts)
-                pad_ctx = 32
-                prev_tail = None
-                for r_start in range(r0, r1 + 1, rows_per_band):
+                # Keep a whole cell on either side of a split. Both halves
+                # must see the same original pixels for the confidence test.
+                halo = model.alpha.shape[0] if y < 0 or dy % ts else 0
+                for r_start in range(r0, r1+1, rows_per_band):
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError()
-                    r_end = min(r1 + 1, r_start + rows_per_band)
-                    ri0 = r_start - r0
-                    y_b0 = ri0 * ts
-                    y_b1 = (r_end - r0) * ts
-                    need_bot = (y + h + 28 > dy) and (r_end <= r1)
-                    arr_main, m_main = _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=allow_tiles)
-                    miss += m_main
-                    if need_bot:
-                        arr_bot, _ = _assemble_rows(out_dir, grid, c0, c1, r_end, r_end + 1, allow_tiles=allow_tiles)
-                        arr_fetch = np.concatenate([arr_main, arr_bot], axis=0)
-                    else:
-                        arr_fetch = arr_main
+                    r_end = min(r1+1, r_start+rows_per_band)
+                    ri0 = r_start-r0
+                    top, bottom = ri0*ts, (r_end-r0)*ts
+                    arr, missed = _assemble_rows(out_dir, grid, c0, c1, r_start, r_end, allow_tiles=allow_tiles)
+                    miss += missed
                     if bal_field is not None:
-                        arr_fetch = bal.apply_strip(arr_fetch, bal_field[0], bal_field[1], W, H, y_b0, y_b0 + arr_fetch.shape[0])
-                    if prev_tail is not None:
-                        ext0 = y_b0 - prev_tail.shape[0]
-                        work_band = np.concatenate([prev_tail, arr_fetch], axis=0)
-                    else:
-                        ext0 = y_b0
-                        work_band = arr_fetch
-                    rep, was_cancel = wma.repair_band(work_band, y_b0, ext0, x, y, w, h, W, H, dx, dy, parity, wm_mask, pad=28, cancel=cancel)
-                    if was_cancel:
-                        raise InterruptedError()
-                    done_wm += rep
-                    out_band = work_band[y_b0 - ext0:y_b1 - ext0]
-                    prev_tail = out_band[-pad_ctx:].copy() if out_band.shape[0] >= pad_ctx else out_band.copy()
+                        arr = bal.apply_strip(arr, bal_field[0], bal_field[1], W, H, top, bottom)
+                    lo, hi = max(0,top-halo), min(H,bottom+halo)
+                    if halo:
+                        parts = [arr]
+                        if lo < top:
+                            parts.insert(0, sample_strip(lo,top))
+                        if hi > bottom:
+                            parts.append(sample_strip(bottom,hi))
+                        arr = np.concatenate(parts, axis=0)
+                        del parts
+                    done_wm += wma.restore_strip(arr, lo, wm_cfg, cancel=cancel, count_range=(top,bottom))
+                    out_band = arr[top-lo:bottom-lo]
                     for local_r in range(r_end - r_start):
                         _emit_row(tw, ri0 + local_r, out_band[local_r * ts:(local_r + 1) * ts])
                         done_tiles += cols
                         if progress:
                             progress(done_tiles, total)
-                log("[水印] 流式并行去水印完成 %d 处" % done_wm)
+                log("[水印] 双重核验后校正 %d 处半透明字迹" % done_wm)
     except InterruptedError:
         try:
             if os.path.exists(dst_tif):

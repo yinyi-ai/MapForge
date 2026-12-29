@@ -231,7 +231,7 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
   <div class="left">
     <div class="brand">
       <div class="mark"></div>
-      <div><h1>MapForge</h1><p>多源影像工作台 · 3.2</p></div><button class="mbtn" id="liveTest">福建实测 · 约 3 GB</button><button class="mbtn" id="quit" title="退出所有页面共用的本地服务">退出</button>
+      <div><h1>MapForge</h1><p>多源影像工作台 · 3.3</p></div><button class="mbtn" id="liveTest">福建实测 · 约 3 GB</button><button class="mbtn" id="quit" title="退出所有页面共用的本地服务">退出</button>
     </div>
     <div class="group">
       <div class="gh"><span>服务</span><em id="svcMeta"></em></div>
@@ -326,7 +326,8 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
           <label class="switch"><input type="checkbox" id="balance"><span class="sw"></span></label>
         </div>
         <div class="sw-row">
-          <div><div class="t">去除水印</div></div>
+          <div><div class="t">去除水印</div><div class="d">重复半透明字迹 · 保护地物边缘</div></div>
+          <button class="mbtn" type="button" id="wmExamples">实测对照</button>
           <label class="switch"><input type="checkbox" id="watermark"><span class="sw"></span></label>
         </div>
         <div class="sw-row" style="display:block">
@@ -747,6 +748,7 @@ $('fmtSeg').onclick = e => {
 $('minLevel')?.addEventListener('change', scheduleEstimate);
 ['w','s','e','n'].forEach(id=>$(id).addEventListener('input', ()=>{ clearPickedTiles(); S.polygons=[]; $('clipPoly').checked=false; $('clipPoly').disabled=true; scheduleEstimate(); drawMap(); }));
 $('clipPoly').addEventListener('change', estimate);
+$('wmExamples').onclick=()=>window.open('/api/watermark-demo?t='+encodeURIComponent(TOKEN),'_blank','noopener,noreferrer');
 $('watermark').addEventListener('change', scheduleEstimate);
 async function loadProvinces(){
   const r = await get('/api/regions?adcode=100000&t=' + encodeURIComponent(TOKEN));
@@ -1198,6 +1200,9 @@ function finish(st){
   if(qa){
     $('qaBox').hidden=false;$('qaBox').classList.toggle('good',!review);
     $('qaSummary').textContent='底图有效率 '+qa.coverage+'%　有效 '+qa.valid+' / '+qa.total+'　缺失 '+qa.missing+'　疑似空白 '+qa.blank+'　注记缺失 '+qa.overlay_missing;
+    if(st.meta.wm_done!==undefined){
+      $('qaSummary').textContent+=st.meta.wm_done?'　已校正 '+st.meta.wm_done+' 处半透明字迹':'　未确认可靠字迹，未执行校正';
+    }
     if(st.meta.change){
       const n=st.meta.change.objects;
       $('qaSummary').textContent+='　疑似新增 '+n.roof_gain+' 处　消亡 '+n.roof_loss+' 处';

@@ -568,6 +568,8 @@ def run_job(cfg):
                 cancel=TASK.cancel,log=TASK.log)
             if TASK.cancel.is_set() or res['kind']=='cancelled':
                 raise InterruptedError
+            if cfg.get("watermark"):
+                TASK.set(meta=dict(TASK.meta,wm_done=res.get("wm_done",0)))
             if res.get("missing",0)>qa.main_missing:
                 raise ValueError("拼接时部分文件不可读，请补片后重试")
             TASK.set(stage="export",cur=0,total=0)
@@ -612,7 +614,7 @@ def run_job(cfg):
         qa.save()
         files.append(qa.path)
         TASK.log("已导出，有异常需复核" if qa.problems else "质检通过，导出完成")
-        TASK.set(files=list(map(str,files)),preview_file=str(prev or ""),meta=dict(TASK.meta,compare=bool(prev and (cfg.get("balance") or cfg.get("watermark") or overlay_dir)),
+        TASK.set(files=list(map(str,files)),preview_file=str(prev or ""),meta=dict(TASK.meta,compare=bool(prev and (cfg.get("balance") or TASK.meta.get("wm_done") or overlay_dir)),
                  sizes={str(f):_fmt_size(f.stat().st_size) for f in files}),done=True,t1=time.time())
     except InterruptedError:
         TASK.log("任务已停止，已下载瓦片保留")
@@ -630,7 +632,7 @@ def run_job(cfg):
 
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MapForge/3.2.0"
+    server_version = "MapForge/3.3.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *a):
@@ -689,6 +691,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, b"not found", "text/plain")
         if not self._auth(qs):
             return
+
+        if p == "/api/watermark-demo":
+            for folder in (os.path.join(BASE,"docs"),os.path.dirname(BASE)):
+                gallery=os.path.join(folder,"去水印实测对照.html")
+                if os.path.isfile(gallery):
+                    return self.send_file(gallery,"text/html; charset=utf-8")
+            return self._send(404,"请使用含实测样例的便携包。".encode("utf8"),"text/plain; charset=utf-8")
 
         if p == "/api/status":
             try:

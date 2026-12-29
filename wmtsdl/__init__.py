@@ -15,4 +15,4 @@
     webui         本地 Web 工作台
     gui           图形界面
 """
-__version__ = "3.2.0"
+__version__ = "3.3.0"
