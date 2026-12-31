@@ -5,7 +5,10 @@ import random
 import re
 import threading
 import time
+from urllib.parse import quote
+
 from .tile_image import is_blank
+from .custom import HEADER_AUTH, auth_options
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
@@ -89,7 +92,7 @@ class Downloader:
         }
         if self.time_value:
             p["TIME"] = self.time_value
-        if tk:
+        if tk and self.tk_param and self.tk_param not in HEADER_AUTH:
             p[self.tk_param] = tk
         return p
 
@@ -99,7 +102,7 @@ class Downloader:
         u = re.sub(r"\{-y\}", str((1 << L) - 1 - row), u, flags=re.I)
         u = re.sub(r"\{y\}", str(row), u, flags=re.I)
         if tk and "{tk}" in u:
-            u = u.replace("{tk}", tk)
+            u = u.replace("{tk}", quote(tk, safe=""))
         return u
 
     def fetch(self, L, row, col):
@@ -118,11 +121,12 @@ class Downloader:
             try:
                 if self.is_xyz:
                     target_url = self._xyz_url(tpl, L, row, col, cur_tk)
-                    prms = {self.tk_param: cur_tk} if (cur_tk and self.tk_param and "{tk}" not in tpl) else None
+                    prms = {self.tk_param: cur_tk} if (cur_tk and self.tk_param and self.tk_param not in HEADER_AUTH and "{tk}" not in tpl) else None
                 else:
                     target_url = tpl
                     prms = self.params(L, row, col, cur_tk)
-                r = sess.get(target_url, params=prms, timeout=self.timeout)
+                r = sess.get(target_url, params=prms, timeout=self.timeout,
+                             **auth_options(self.tk_param, cur_tk))
                 ct = (r.headers.get("Content-Type") or "").lower()
                 if r.status_code == 200 and ("image" in ct or self.is_xyz and len(r.content) > 64 and not r.content[:20].lstrip().startswith((b"<", b"{"))):
                     if "png" in ct or r.content[:4] == b"\x89PNG":
@@ -133,6 +137,8 @@ class Downloader:
                         ext = "img"
                     return True, r.content, ext, ""
                 if r.status_code == 200:
+                    if cur_tk:
+                        return False, None, None, "服务端返回非图片，请检查服务地址和认证方式"
                     return False, None, None, "服务端返回非图片(%s): %s" % (ct, r.text[:160])
                 if r.status_code in (401, 403):
                     switched = False
@@ -144,6 +150,8 @@ class Downloader:
                                 self.log("[下载] 密钥受限(%d)，自动切换至第 %d/%d 把备用密钥" % (r.status_code, self._tk_idx + 1, len(self.tks)))
                     if switched:
                         continue
+                    if cur_tk:
+                        return False, None, None, "HTTP %d 无权限，请核对密钥与图层授权" % r.status_code
                     hint = ""
                     try:
                         j = r.json()

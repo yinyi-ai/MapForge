@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse, quote
 
 from . import balance as bal
 from . import capabilities as caps
+from .custom import custom_source
 from . import downloader as dl
 from . import geotiff
 from . import grid as gridmod
@@ -59,7 +60,7 @@ _FJ_SEM = threading.Semaphore(6)
 
 
 def _get_proxy_dl(url_str, info_obj, time_v, tk_str, tk_prm, proxy):
-    key = (url_str, info_obj.layer or "", time_v or "", tk_str or "", proxy or "")
+    key = (url_str, info_obj.layer or "", time_v or "", tk_prm, tk_str or "", proxy or "")
     with _CAPS_LOCK:
         d_obj = _PROXY_DL_CACHE.get(key)
     if d_obj is None:
@@ -148,13 +149,13 @@ def resolve_tk(provider, given=""):
 def get_caps(url, layer="", tk=None, tk_param="tk", refresh=False, proxy=None, xyz_cfg=None):
     if "{z}" in url.lower() and "{x}" in url.lower():
         return caps.make_xyz_info(url, **(xyz_cfg or {}))
-    key = (url.rstrip("?"), layer or "", proxy or "", production.fingerprint(tk))
+    key = (url.rstrip("?"), layer or "", proxy or "", tk_param, production.fingerprint(tk))
     if not refresh:
         with _CAPS_LOCK:
             hit = _CAPS_CACHE.get(key)
         if hit is not None:
             return hit
-    first_tk = dl._parse_tks(tk)[0] if tk else None
+    first_tk = (dl._parse_tks(tk) or [None])[0]
     info = caps.fetch_capabilities(url, layer, tk=first_tk, tk_param=tk_param, refresh=refresh, proxy=proxy)
     with _CAPS_LOCK:
         _CAPS_CACHE[key] = info
@@ -249,9 +250,9 @@ RUN_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------- 探测
 def probe_levels(info, url, tk, tk_param, time_value, center,
-                 workers=18, timeout=6, proxy=None):
+                 workers=18, timeout=6, proxy=None, declared_only=False):
     lon, lat = center
-    if getattr(info, "is_xyz", False):
+    if getattr(info, "is_xyz", False) or declared_only:
         return [{"l": L, "state": "ok", "res": info.grid(L).res_deg(), "res_m": info.grid(L).res_m(lat), "msg": ""} for L in info.level_list], list(info.level_list)
     style = info.styles[0] if info.styles else "default"
     d = dl.Downloader(url, info.layer or "", style, caps.pick_format(info),
@@ -318,7 +319,7 @@ def probe_times(info, url, tk, tk_param, bbox, level=None, workers=16, timeout=8
     g = info.grid(L)
     c0, c1, r0, r1 = g.bbox_to_tiles(w, s, e, n)
     key = (url.rstrip("?"), info.layer or "", info.tilematrixset, tuple(times),
-           L, c0, c1, r0, r1, production.fingerprint(tk), proxy or "")
+           L, c0, c1, r0, r1, tk_param, production.fingerprint(tk), proxy or "")
     with _CAPS_LOCK:
         hit = _TIME_CACHE.get(key)
         if hit is not None and time.monotonic() < hit[0]:
@@ -445,9 +446,7 @@ def run_job(cfg):
         # --- 解析服务
         custom = (cfg.get("custom_url") or "").strip()
         if custom:
-            provider = {"id": "custom", "name": "自定义服务", "tk_param": "tk",
-                        "center": [0, 0]}
-            ds = {"url": custom, "label": "自定义 XYZ" if "{z}" in custom.lower() else "自定义 WMTS", "short": "custom"}
+            provider, ds = custom_source(custom, cfg.get("tk_param", "tk"))
         else:
             provider = pick_provider(cfg.get("provider"))
             if not provider:
@@ -530,8 +529,14 @@ def run_job(cfg):
         # Reusing a named job is intentional only for identical source grids.
         name = prod.safe_name(cfg.get('name'))
         base = Path(cfg.get("out") or Path.home()/"Desktop"/"天地图成果") / name
-        sig = prod.fingerprint([ds["url"], info.layer, info.tilematrixset, info.styles,
-                                info.supported_crs, info.tile_size, tv, ds.get("overlay_url")])
+        def work_key(date):
+            identity = [ds["url"], info.layer, info.tilematrixset, info.styles,
+                        info.supported_crs, info.tile_size, date, ds.get("overlay_url")]
+            if custom and tk:
+                identity.extend([tk_param, prod.fingerprint(tk)])
+            return prod.fingerprint(identity)
+
+        sig = work_key(tv)
         work = base / "_work" / sig
         work.mkdir(parents=True, exist_ok=True)
         if cfg.get('live') and shutil.disk_usage(work).free<px_w*px_h*3+5_000_000_000:
@@ -659,8 +664,7 @@ def run_job(cfg):
             qa.save(files+review_files)
             if TASK.cancel.is_set():
                 raise InterruptedError
-            earlier=prod.fingerprint([ds["url"], info.layer, info.tilematrixset, info.styles,
-                                     info.supported_crs, info.tile_size, cfg['previous_time'], ds.get("overlay_url")])
+            earlier = work_key(cfg['previous_time'])
             prior=base.parent/prod.safe_name(cfg['previous'])/'_work'/earlier/'t'
             if not prior.is_dir():
                 raise ValueError("本期已导出。缺少前期瓦片，未生成建筑增减候选图")
@@ -716,11 +720,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy","no-referrer")
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def send_json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
@@ -999,9 +1003,16 @@ class Handler(BaseHTTPRequestHandler):
         ds = pick_dataset(prov, ds_id) if prov and ds_id else None
         if not tk_raw and prov:
             tk_raw = resolve_tk(prov, "")
-        first_tk = dl._parse_tks(tk_raw)[0] if tk_raw else ""
+        first_tk = (dl._parse_tks(tk_raw) or [""])[0]
+        param = (qs.get("tk_param") or ["tk"])[0] if cu else None
+        if cu:
+            try:
+                _, ds = custom_source(cu, param)
+                cu = ds["url"]
+            except ValueError:
+                return self._send(400, b"bad tile source", "text/plain")
 
-        ckey = (cu or pid, ds_id, want_layer, tv, ov_on, kind_q, production.fingerprint(first_tk), proxy or "", z, x, y)
+        ckey = (cu or pid, ds_id, want_layer, tv, ov_on, kind_q, param, production.fingerprint(first_tk), proxy or "", z, x, y)
         with _CAPS_LOCK:
             hit = _PROXY_CACHE.get(ckey)
         if hit is not None:
@@ -1020,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
 
         def _fetch_one(d_obj, url_k, tv_k, L, row, col, allow_blank=False):
-            rk = (url_k,proxy,allow_blank,d_obj.layer,d_obj.tms,tuple(d_obj.tks), tv_k or "", L, row, col)
+            rk = (url_k,proxy,allow_blank,d_obj.layer,d_obj.tms,d_obj.tk_param,tuple(d_obj.tks), tv_k or "", L, row, col)
             with _CAPS_LOCK:
                 cached = _RAW_TILE_CACHE.get(rk)
             if cached is not None:
@@ -1172,9 +1183,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if cu:
                 has_primary = True
-                xyz_c = {"min_l": 1, "max_l": 18, "fmt": "png", "title": "custom"} if ("{z}" in cu.lower() and "{x}" in cu.lower()) else None
-                i_obj = get_caps(cu, want_layer, tk=first_tk or None, proxy=proxy, xyz_cfg=xyz_c)
-                res_tile = _compose_merc_or_geo(cu, i_obj, tv, first_tk, "tk")
+                i_obj = get_caps(cu, want_layer, tk=first_tk or None, tk_param=param, proxy=proxy)
+                res_tile = _compose_merc_or_geo(cu, i_obj, tv, first_tk, param)
             elif ds:
                 need_tk = bool(prov.get("tk_param"))
                 if (not need_tk) or first_tk:
@@ -1205,9 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
     def _service(self, body):
         custom = (body.get("custom_url") or "").strip()
         if custom:
-            is_xyz = ("{z}" in custom.lower() and "{x}" in custom.lower())
-            return ({"id": "custom", "name": "自定义服务", "tk_param": "tk", "center": [0, 0], "is_custom": True},
-                    {"url": custom, "label": "自定义 " + ("XYZ" if is_xyz else "WMTS"), "short": "custom", "xyz": is_xyz})
+            return custom_source(custom, body.get("tk_param", "tk"))
         p = pick_provider(body.get("provider"))
         if not p:
             raise RuntimeError("未知服务商")
@@ -1224,19 +1232,30 @@ class Handler(BaseHTTPRequestHandler):
         xyz_cfg = {"min_l": ds.get("min_level", 1), "max_l": ds.get("max_level", 18), "fmt": ds.get("fmt", "png"), "title": ds["label"]} if ds.get("xyz") else None
         info = get_caps(ds["url"], want_layer, tk=tk or None, tk_param=p.get("tk_param", "tk"), refresh=bool(body.get("refresh")), proxy=proxy, xyz_cfg=xyz_cfg)
         center = body.get("center") or p.get("center") or [116.4, 39.9]
+        bounds = info.wgs84_bbox if p.get("is_custom") else None
+        if bounds:
+            w, s, e, n = bounds
+            center = [(w + e) / 2, (s + n) / 2]
         times = info.time_values or []
         if not tk and p.get("tk_param") and not p.get("is_custom") and not ds.get("xyz"):
             lat = center[1]
             levels = [{"l": L, "state": "need_tk", "res": info.grid(L).res_deg(), "res_m": info.grid(L).res_m(lat), "msg": "请先填入许可密钥"} for L in info.level_list]
             return self.send_json({"ok": True, "service": p["name"], "dataset": ds["label"], "layer": info.layer, "layers": info.layers, "title": info.title, "crs": "经纬度" if info.crs_kind == "geo" else "墨卡托", "tile_size": info.tile_size, "levels": levels, "usable": [], "best": None, "times": times, "time_count": len(times), "note": "请填入许可密钥 (tk) 以探测可用层级", "center": center, "has_tk": False})
-        levels, usable = probe_levels(info, ds["url"], tk, p.get("tk_param", "tk"), times[0] if times else None, center, proxy=proxy)
+        # A missing tile at one point cannot rule out a regional layer.
+        levels, usable = probe_levels(info, ds["url"], tk, p.get("tk_param", "tk"),
+                                      times[0] if times else None, center, proxy=proxy,
+                                      declared_only=p.get("is_custom") and not bounds)
+        if p.get("is_custom"):
+            usable = [x["l"] for x in levels if x["state"] in ("ok", "nodata")]
         denied = [x["l"] for x in levels if x["state"] == "denied"]
         note = ""
         if denied and usable:
             note = "L%s 无权限" % ",".join(str(x) for x in denied)
+        elif not usable and p.get("is_custom") and not denied:
+            note = "未取得瓦片，请检查服务地址、图层范围和网络连接"
         elif not usable:
             note = "所有层级都取不到瓦片，请检查密钥"
-        self.send_json({"ok": True, "service": p["name"], "dataset": ds["label"], "layer": info.layer, "layers": info.layers, "title": info.title, "crs": "经纬度" if info.crs_kind == "geo" else "墨卡托", "tile_size": info.tile_size, "levels": levels, "usable": usable, "best": max(usable) if usable else None, "times": times, "time_count": len(times), "note": note, "center": center, "has_tk": bool(tk)})
+        self.send_json({"ok": True, "service": p["name"], "dataset": ds["label"], "layer": info.layer, "layers": info.layers, "title": info.title, "crs": "经纬度" if info.crs_kind == "geo" else "墨卡托", "tile_size": info.tile_size, "levels": levels, "usable": usable, "best": max(usable) if usable else None, "times": times, "time_count": len(times), "note": note, "center": center, "bounds": bounds, "has_tk": bool(tk)})
 
     def api_probe_times(self, body):
         p, ds = self._service(body)

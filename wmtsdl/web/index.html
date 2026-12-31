@@ -252,8 +252,18 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
         </div>
         <div class="field" id="dsField"><label>数据集</label><select id="dataset"></select><div class="hint" id="dsUrlHint" style="margin-top:5px;word-break:break-all"></div></div>
         <div class="field" id="urlField" hidden>
-          <label>WMTS 或 XYZ 地址（支持 {z}/{x}/{y}）</label>
+          <label for="customUrl">WMTS 或 XYZ 地址（支持单位内网）</label>
           <input type="text" id="customUrl" placeholder="https://…/wmts 或 https://…/{z}/{x}/{y}.png" spellcheck="false">
+          <label for="customAuth" style="margin-top:10px">密钥传递方式</label>
+          <select id="customAuth">
+            <option value="tk">URL 参数 · tk</option>
+            <option value="token">URL 参数 · token</option>
+            <option value="key">URL 参数 · key</option>
+            <option value="access_token">URL 参数 · access_token</option>
+            <option value="@bearer">请求头 · Authorization (Bearer)</option>
+            <option value="@api-key">请求头 · X-API-Key</option>
+          </select>
+          <div class="hint" style="margin-top:6px">免认证时密钥留空。Bearer 只填令牌，更改地址会清空密钥。</div>
         </div>
         <div class="field" id="layerField" hidden><label>图层</label><select id="customLayer"></select></div>
         <div class="sw-row" id="overlayRow" hidden style="border:0;padding:0 0 10px">
@@ -271,13 +281,18 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
             <label class="switch"><input type="checkbox" id="remember"><span class="sw"></span></label>
           </div>
         </div>
+        <div class="row" id="connectRow" hidden>
+          <button class="ghost" id="connectSource">连接图源</button>
+          <button class="ghost" id="locateSource" hidden title="仅移动地图，不修改下载范围">定位图层</button>
+        </div>
+        <div class="hint" id="sourceHint" hidden style="margin-top:6px"></div>
       </div>
     </div>
     <div class="group">
       <div class="gh"><span>范围</span><em id="crsMeta"></em></div>
       <div class="card">
-        <div class="field">
-          <label>按行政区划选择（省 / 市 / 县）</label>
+        <details class="field" id="onlineRegion">
+          <summary style="cursor:pointer;margin-bottom:8px">行政区划与地名搜索（需公网）</summary>
           <div class="row" style="gap:6px">
             <select id="regProv"><option value="">选择省份…</option></select>
             <select id="regCity" disabled><option value="">地市…</option></select>
@@ -287,7 +302,7 @@ select,input[type=text],input[type=password],input[type=number]{height:34px;back
             <input type="text" id="regSearch" placeholder="或直接搜市县名，如 厦门市 / 同安区" style="height:34px;font-size:12.5px">
             <button class="ghost" id="regSearchBtn" style="height:34px;padding:0 12px;flex:none;font-size:12.5px">查找</button>
           </div>
-        </div>
+        </details>
         <div class="row">
           <div class="field"><label>西界 / W</label><input type="number" id="w" step="0.000001" value="118.05"></div>
           <div class="field"><label>东界 / E</label><input type="number" id="e" step="0.000001" value="118.57"></div>
@@ -547,7 +562,11 @@ async function boot(){
   if (pref) sel.value = pref.id;
   sel.onchange = () => selectProvider(sel.value, false);
   selectProvider(sel.value, true);
-  loadProvinces().then(()=>syncRegionScope(true));
+  $('onlineRegion').ontoggle=async()=>{
+    if(!$('onlineRegion').open)return;
+    if(!S.allProvinces.length)await loadProvinces();
+    await syncRegionScope(true);
+  };
 }
 function selectProvider(id, isInit){
   S.provider = S.providers.find(p => p.id === id) || null;
@@ -555,15 +574,17 @@ function selectProvider(id, isInit){
   if (!S.provider) return;
   $('tk').value = S.kind==='custom'?'':S.tkSaved[S.provider.id] || '';
   syncRegionScope(!!isInit);
-  renderKinds();
+  renderKinds(isInit);
 }
-function renderKinds(){
+function renderKinds(isInit){
   const kinds = new Set((S.provider?.datasets||[]).map(d=>d.kind));
   let k = S.kind;
   if (k!=='custom' && !kinds.has(k)) k = [...kinds][0] || 'custom';
-  setKind(k);
+  setKind(k,isInit);
 }
-function setKind(k){
+function setKind(k,isInit=false){
+  clearTimeout(probeTimer);
+  if(k!==S.kind)$('onlineRegion').open=false;
   if (k==='custom' && S.kind!=='custom') $('tk').value='';
   if(k!=='custom' && S.kind==='custom') $('tk').value=S.tkSaved[S.provider.id]||'';
   S.kind = k; invalidate();refreshMapTiles();
@@ -576,10 +597,11 @@ function setKind(k){
   $('remember').closest('.sw-row').hidden=k==='custom'||!S.provider?.tk_param;
   $('tk').closest('.field').hidden=k!=='custom'&&!S.provider?.tk_param;
   $('urlField').hidden = k!=='custom';
+  $('connectRow').hidden=k!=='custom'&&!isInit;
   if (k==='custom'){
     S.dataset = null; S.hasOverlay = false; $('overlayRow').hidden = true; $('dsUrlHint').textContent = '';
     $('svcMeta').textContent = '';
-    if ($('customUrl').value.trim()) probe(); else renderLevelsPlaceholder('输入 WMTS 或 XYZ 地址后读取');
+    renderLevelsPlaceholder('填写地址后点击「连接图源」');
   } else {
     const isImg = (k === 'image') && (!S.provider || S.provider.id !== 'public_xyz');
     if ($('fmtSeg').querySelector('[aria-selected=true]').dataset.fmt !== 'mbtiles'){
@@ -604,7 +626,9 @@ function setKind(k){
     if (list[0]) sel.value = list[0].short;
     syncDs();
     refreshMapTiles();
-    if (S.dataset) probe(); else { S.info = null; $('svcMeta').textContent = ''; renderLevelsPlaceholder('当前服务商不提供此类型图层'); }
+    if (isInit && S.dataset && ($('tk').value || !S.provider.tk_param)){
+      renderLevelsPlaceholder('点击「连接图源」读取层级');
+    } else if (S.dataset) probe(); else { S.info = null; $('svcMeta').textContent = ''; renderLevelsPlaceholder('当前服务商不提供此类型图层'); }
   }
 }
 let probeTimer = null;
@@ -612,19 +636,22 @@ function scheduleProbe(){ invalidate(); refreshMapTiles(); clearTimeout(probeTim
 async function probe(saved=null){
   clearTimeout(probeTimer);
   invalidate(); const seq=++probeSeq;
-  const body = {
-    provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '',
-    tk: $('tk').value.trim(), proxy: $('proxy')?.value.trim() || '',
-    custom_url: S.kind==='custom' ? $('customUrl').value.trim() : ''
-  };
+  const body = source();
+  if(S.kind==='custom')body.center=[M.lon,M.lat];
+  else $('connectRow').hidden=true;
   if (S.kind==='custom' && !body.custom_url){ renderLevelsPlaceholder('输入 WMTS 或 XYZ 地址后读取'); return; }
   if (S.kind!=='custom' && !body.dataset) return;
   if(S.kind!=='custom' && S.provider.tk_param && !body.tk){renderLevelsPlaceholder('填入许可密钥后读取层级');updateMapTip();return;}
   $('svcMeta').textContent = '读取中…';
-  renderLevelsPlaceholder('探测层级权限…');
+  renderLevelsPlaceholder(S.kind==='custom'?'读取图源…':'探测层级权限…');
   const r = await post('/api/probe', body); if(seq!==probeSeq)return;
   if (r.error){ $('svcMeta').textContent = ''; renderLevelsPlaceholder(r.error); note(r.error); return; }
   S.info = r; S.usable = r.usable || [];
+  $('locateSource').hidden=!r.bounds;
+  if(S.kind==='custom'){
+    $('sourceHint').hidden=false;
+    $('sourceHint').textContent=r.note || (r.bounds?'定位图层只移动地图，请另行框选下载范围。':'请定位到服务覆盖区。可选层级以实际返回的瓦片为准。');
+  }
   const lvs = r.levels || [];
   $('svcMeta').textContent = lvs.length ? ('L' + lvs[0].l + '–' + lvs[lvs.length-1].l) : '';
   $('crsMeta').textContent = r.crs || '';
@@ -736,12 +763,11 @@ async function estimate(){
   const bbox = readBBox(); if (!bbox || (!S.dataset && S.kind!=='custom') || !S.info) return;
   if (bbox[0] >= bbox[2] || bbox[1] >= bbox[3]){ $('stats').hidden = true; setHint('范围无效：要求 西 < 东 且 南 < 北', true); return; }
   const body = {
-    provider: S.provider?.id, dataset: S.dataset, layer: S.layer || '', tk: $('tk').value.trim(),
-    custom_url: S.kind==='custom'? $('customUrl').value.trim() : '',
+    ...source(),
     level: S.level, min_level: parseInt($('minLevel')?.value||S.level,10),
     format: $('fmtSeg').querySelector('[aria-selected=true]').dataset.fmt,
     balance:$('balance').checked,watermark:$('watermark').checked,
-    proxy: $('proxy')?.value.trim() || '', bbox, clip: $('clipPoly').checked, polygons: S.polygons, picked_tiles: S.pickedTiles
+    bbox, clip: $('clipPoly').checked, polygons: S.polygons, picked_tiles: S.pickedTiles
   };
   if(!S.level||!S.usable.includes(S.level)) return;
   if(features.length && $('perFeature').checked){
@@ -790,8 +816,23 @@ function paintSteps(stage){
     if (order.indexOf(k) < idx) s.classList.add('done'); else if (order.indexOf(k) === idx) s.classList.add('on');
   });
 }
-$('tk').addEventListener('input', ()=>{ scheduleProbe(); drawMap(); });
-$('customUrl').addEventListener('input', scheduleProbe);
+function customChanged(){
+  clearTimeout(probeTimer); invalidate(); refreshMapTiles();
+  $('svcMeta').textContent='';
+  renderLevelsPlaceholder('点击「连接图源」读取层级');
+}
+$('tk').addEventListener('input', ()=>{ if(S.kind==='custom')customChanged();else scheduleProbe(); });
+$('customUrl').addEventListener('input', ()=>{
+  $('tk').value=''; S.layer=''; $('layerField').hidden=true; customChanged();
+});
+$('customAuth').onchange=customChanged;
+$('connectSource').onclick=()=>probe();
+$('locateSource').onclick=()=>{
+  if(S.info?.bounds)fitMapToBBox(S.info.bounds, S.info.levels[0].l);
+};
+for(const id of ['customUrl','tk'])$(id).addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&S.kind==='custom')probe();
+});
 $('eye').onclick = () => { const i = $('tk'); i.type = i.type === 'password' ? 'text' : 'password'; };
 $('kindSeg').onclick = e => { const b = e.target.closest('button'); if (b) setKind(b.dataset.kind); };
 $('fmtSeg').onclick = e => {
@@ -815,10 +856,12 @@ function regionQuery(params){
 async function loadProvinces(){
   const r = await regionQuery({adcode:'100000'});
   if (r.ok) S.allProvinces = r.items || [];
+  else setHint('在线区划不可用，可直接框选、输入坐标或导入矢量。',true);
 }
 async function syncRegionScope(isInit){
+  if(!$('onlineRegion').open)return;
   const p = $('regProv'), city = $('regCity'), cty = $('regCounty');
-  const scopeAd = S.provider?.scope_adcode || '';
+  const scopeAd = S.kind==='custom'?'':S.provider?.scope_adcode || '';
   if (scopeAd){
     const items = S.allProvinces.filter(it=>it.adcode===scopeAd);
     const label = S.provider?.scope_name || (items[0]?.name || '福建省');
@@ -892,7 +935,7 @@ $('regCounty').onchange = async () => {
 $('regSearchBtn').onclick = async () => {
   const q = $('regSearch').value.trim(); if (!q) return;
   setHint('查找行政区「' + q + '」…');
-  const sc = S.provider?.scope_adcode || '';
+  const sc = S.kind==='custom'?'':S.provider?.scope_adcode || '';
   const r = await post('/api/search',{q,scope_adcode:sc,proxy:$('proxy').value.trim(),tk:S.provider.id==='tdt_national'&&S.kind!=='custom'?$('tk').value.trim():''});
   if (!r.ok){ setHint(r.error || '查找失败', true); return; }
   clearPickedTiles(); const b = r.bbox;
@@ -938,11 +981,12 @@ function lon2px(lon,z){ return (lon+180)/360*Math.pow(2,z)*256; }
 function lat2py(lat,z){ const r=Math.max(-85,Math.min(85,lat))*Math.PI/180; return (1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*Math.pow(2,z)*256; }
 function px2lon(x,z){ return x/(Math.pow(2,z)*256)*360-180; }
 function py2lat(y,z){ const n=Math.PI-2*Math.PI*y/(Math.pow(2,z)*256); return 180/Math.PI*Math.atan(0.5*(Math.exp(n)-Math.exp(-n))); }
-function fitMapToBBox(){
-  const b=readBBox(); if(!b) return;
+function fitMapToBBox(b=readBBox(),minZoom=2){
+  if(!b) return;
   const cv=$('mapCanvas'); if(!cv||!cv.clientWidth) return;
   M.lon=(b[0]+b[2])/2; M.lat=(b[1]+b[3])/2;
-  for(let z=16;z>=2;z--){
+  M.z=Math.min(18,Math.max(2,minZoom));
+  for(let z=Math.max(16,M.z);z>=M.z;z--){
     const pw=Math.abs(lon2px(b[2],z)-lon2px(b[0],z)), ph=Math.abs(lat2py(b[1],z)-lat2py(b[3],z));
     if(pw<=cv.clientWidth*0.72 && ph<=cv.clientHeight*0.72){ M.z=z; break; }
   }
@@ -1013,15 +1057,16 @@ function initMap(){
   };
   $('btnGrid').onclick=()=>{ M.showGrid=!M.showGrid; $('btnGrid').setAttribute('aria-pressed',String(M.showGrid)); drawMap(); };
   $('btnRefresh').onclick=refreshMapTiles;
-  $('btnFit').onclick=fitMapToBBox;
+  $('btnFit').onclick=()=>fitMapToBBox();
   $('time').addEventListener('change',()=>{$('timeline').value=$('time').selectedIndex;refreshMapTiles()});
   $('overlay').addEventListener('change', refreshMapTiles);
   $('proxy')?.addEventListener('change', ()=>{
     if(fixed)fixed.proxy=$('proxy').value.trim();
     const saved=S.info ? {level:S.level,time:$('time').value,
       checked:new Set([...$('timesList').querySelectorAll(':checked')].map(i=>i.value))} : null;
-    probe(saved); refreshMapTiles();
-    if(!S.allProvinces.length)loadProvinces().then(()=>syncRegionScope(false));
+    if(S.kind==='custom'&&!saved)customChanged(); else probe(saved);
+    refreshMapTiles();
+    if($('onlineRegion').open&&!S.allProvinces.length)loadProvinces().then(()=>syncRegionScope(false));
   });
   $('tk').addEventListener('change', refreshMapTiles);
   $('btnZIn').onclick=()=>{ M.z=Math.min(18,M.z+1); drawMap(); };
@@ -1092,6 +1137,8 @@ function buttons(){
   $('pause').textContent=paused?'继续':'暂停';
 }
 function invalidate(){
+  $('locateSource').hidden=true;
+  $('sourceHint').hidden=true;
   resetPickedEstimate();
   probeSeq++;estimateSeq++;S.timeSeq++;S.info=null;S.level=0;S.usable=[];S.allTimes=[];S.ready=false;
   $('timeField').hidden=true;$('time').replaceChildren();$('timesList').replaceChildren();
@@ -1140,7 +1187,8 @@ function timeChoices(list){
 }
 $('timeline').oninput=()=>{$('time').selectedIndex=+$('timeline').value;refreshMapTiles()};
 function source(){
-  return {provider:S.provider?.id,dataset:S.dataset,layer:S.layer||'',time:$('time').value||'',
+  return {provider:S.kind==='custom'?'custom':S.provider?.id,dataset:S.dataset,layer:S.layer||'',time:$('time').value||'',
+    tk_param:S.kind==='custom'?$('customAuth').value:undefined,
     custom_url:S.kind==='custom'?$('customUrl').value.trim():'',tk:$('tk').value.trim(),proxy:$('proxy').value.trim(),
     kind:S.kind,overlay:$('overlay').checked&&S.hasOverlay?1:0};
 }

@@ -17,6 +17,7 @@ except ImportError:
     from pip._vendor import requests
 
 from . import grid as gridmod
+from .custom import HEADER_AUTH, auth_options
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".wmtsdl", "caps")
 CACHE_TTL = 86400  # 一天
@@ -56,6 +57,7 @@ class ServiceInfo:
         self.crs_kind = gridmod.GEO
         self.levels = {}            # {L: {"id":..,"mw":..,"mh":..,"tw":..,"th":..,"sd":..}}
         self.layers = []
+        self.wgs84_bbox = None
         self.tile_size = 256
         self.is_xyz = False
         self.xyz_url = ""
@@ -113,6 +115,7 @@ def make_xyz_info(url, min_l=1, max_l=18, fmt="png", title="XYZ 切片"):
 def fetch_capabilities(url, layer="", tk=None, tk_param="tk", timeout=30, use_cache=True, refresh=False, proxy=None):
     """获取并解析能力文档。返回 ServiceInfo。"""
     cp = _cache_path(url, (layer or "") + "|proxy=" + proxy if proxy else layer)
+    use_cache = use_cache and not tk and "?" not in url
     if use_cache and not refresh and os.path.exists(cp):
         try:
             if time.time() - os.path.getmtime(cp) < CACHE_TTL:
@@ -124,13 +127,19 @@ def fetch_capabilities(url, layer="", tk=None, tk_param="tk", timeout=30, use_ca
             pass
 
     params = {"SERVICE": "WMTS", "VERSION": "1.0.0", "REQUEST": "GetCapabilities"}
-    if tk:
+    if tk and tk_param and tk_param not in HEADER_AUTH:
         params[tk_param] = tk
     px = {"http": proxy, "https": proxy} if proxy else None
-    r = requests.get(url, params=params, timeout=timeout, proxies=px)
+    r = requests.get(url, params=params, timeout=timeout, proxies=px, **auth_options(tk_param, tk))
+    if r.is_redirect:
+        raise ValueError("图源发生重定向，请填写认证服务的最终地址")
+    if r.status_code in (401, 403):
+        raise ValueError("HTTP %d 无权限，请检查密钥、认证方式和图层授权" % r.status_code)
     r.raise_for_status()
     xml = r.text
     info = parse_capabilities(xml, layer)
+    if not use_cache:
+        return info
 
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -222,6 +231,15 @@ def parse_capabilities(xml_text, want_layer=None):
 
     info = ServiceInfo()
     info.layer = chosen["id"]
+    bounds = _first(lay, "WGS84BoundingBox")
+    if bounds is not None:
+        try:
+            w, s_lat = map(float, _text(bounds, "LowerCorner", "").split())
+            e, n = map(float, _text(bounds, "UpperCorner", "").split())
+            if -180 <= w < e <= 180 and -90 <= s_lat < n <= 90:
+                info.wgs84_bbox = [w, s_lat, e, n]
+        except ValueError:
+            pass
     info.title = _text(lay, "Title", chosen["id"])
     info.layers = all_layers
     info.formats = [t.text.strip() for t in _children(lay, "Format") if t.text]
